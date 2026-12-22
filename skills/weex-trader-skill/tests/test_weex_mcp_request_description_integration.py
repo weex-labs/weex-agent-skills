@@ -189,6 +189,35 @@ class McpRequestDescriptionIntegrationTests(unittest.TestCase):
                 self.assertEqual(headers["access-sign"], "***")
                 self.assertEqual(headers["access-timestamp"], "<generated-at-send>")
 
+    def test_trader_spot_config_points_to_existing_account_read_before_credentials(self) -> None:
+        from weex_mcp_gateway import LocalMcpGateway, McpGatewayError
+
+        if importlib.util.find_spec("weex_mcp") is None:
+            self.skipTest("verified weex-mcp package is not installed")
+        binding_key = "offline-test-local-binding-key-for-spot-config"
+        binding_status = {
+            "present": True, "valid": True, "length": len(binding_key),
+            "fp_sha256": hashlib.sha256(binding_key.encode()).hexdigest()[:16],
+        }
+        credential_loader = mock.Mock(return_value=SimpleNamespace(
+            api_key="fixture-key", api_secret="fixture-secret", api_passphrase="fixture-pass",
+        ))
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected HTTP request")):
+            gateway = LocalMcpGateway(
+                profile_id="offline-spot-config",
+                effective_spot_base_url="https://api-spot.weex.com",
+                effective_futures_base_url="https://api-contract.weex.com",
+                trade_enabled=False, wallet_enabled=False, timeout_seconds=3,
+                profile_loader=lambda profile_id: {"profile_id": profile_id},
+                credential_loader=credential_loader, binding_key_loader=lambda: binding_key,
+                binding_key_status_loader=lambda: binding_status,
+            )
+            with self.assertRaises(McpGatewayError) as error:
+                gateway.call_typed_tool("account_get_config", {"market": "spot", "trading_mode": "live"})
+        self.assertEqual(error.exception.code, "unsupported_tool")
+        self.assertIn("spot.account.get_account_balance", error.exception.message)
+        credential_loader.assert_not_called()
+
     def test_standard_demo_domains_describe_the_existing_four_routes(self) -> None:
         import weex_contract_api as contract
         import weex_mcp_read_compat as read

@@ -2139,6 +2139,11 @@ class LocalMcpGateway:
         if reconciliation_binding is not None and module != "account":
             raise McpGatewayError("invalid_arguments", "An original account binding is valid only for account reads.")
         self._require_official_demo_operation(name, arguments, prove_route=True)
+        if name == "account_get_config" and arguments == {"market": "spot", "trading_mode": "live"}:
+            raise McpGatewayError(
+                "unsupported_tool",
+                "Trader's account_get_config is Futures-only. Use spot.account.get_account_balance for Spot account information.",
+            )
         call_id = self._next_id("call")
         context = self._context(execution_grant=execution_grant, request_id=call_id) if module != "market" else None
         if reconciliation_binding is not None:
