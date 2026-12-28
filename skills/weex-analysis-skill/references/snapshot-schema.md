@@ -77,6 +77,10 @@ Accepted aliases include:
 - quantity: `quantity`, `qty`, `size`
 - realized PnL: `realized_pnl`, `realizedPnl`, `pnl`, `profit`
 - fee: `fee`, `fees`, `commission`
+- fee asset: `commission_asset` or `commissionAsset`; realized-PnL asset: `realized_pnl_asset` or `realizedPnlAsset`.
+- Optional top-level `amount_asset` declares the common currency of already normalized input amounts without a row-level asset. An explicit row asset takes precedence. Bills use `asset` or `coinName`. No asset is inferred from a symbol, buy/sell side, or another amount.
+- Nonzero amounts with absent/conflicting assets, or missing amounts, cannot contribute to a single net figure. The result preserves known groups such as `fees_by_asset` and returns `null` for an unavailable scalar. Zero amounts do not require conversion. No FX or cost-basis estimate is synthesized.
+- Replay/profile keeps closure, holding time, and other independent behaviors. Win rates disclose the usable outcome sample count; profit factor, averages, and monetary rankings require a single comparable denomination. Included bills are combined only when compatible with episode PnL; raw rows take precedence over cached payoff metrics.
 
 ## Replay / Profile Input
 

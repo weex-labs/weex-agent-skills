@@ -6,11 +6,13 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -27,12 +29,17 @@ TASK_STORE_FILENAME = "monitor-tasks.json"
 TASK_DB_FILENAME = "monitor-tasks.sqlite3"
 POSITION_PNL_MONITOR = "position_pnl_monitor"
 ORDER_BASELINE_PNL_MONITOR = "order_baseline_pnl_monitor"
+SEPARATED_FIXED_QUANTITY_UNSUPPORTED = "separated_position_fixed_quantity_unsupported"
+SEPARATED_FIXED_QUANTITY_DETAIL = "A separated position can only be closed automatically in full by its position ID. Review the fixed close quantity manually."
+_TRADER_INTENT_CONFLICT = "intent_conflict"
 VALID_TASK_TYPES = {POSITION_PNL_MONITOR, ORDER_BASELINE_PNL_MONITOR}
 PNL_MONITOR_TASK_TYPES = {POSITION_PNL_MONITOR, ORDER_BASELINE_PNL_MONITOR}
 VALID_POSITION_SIDES = {"LONG", "SHORT"}
 VALID_OPERATORS = {">", ">=", "<", "<="}
 VALID_CALLBACK_TYPES = {"current_thread"}
 VALID_MARKETS = {"futures"}
+_POSITION_PRICE_KEYS = ("mark_price", "markPrice", "last_price", "lastPrice", "current_price", "price")
+_AVAILABLE_QUANTITY_KEYS = ("available_quantity", "availableQuantity", "availableQty", "availQty", "available")
 DEFAULT_TRADING_MODE = "live"
 VALID_TRADING_MODES = {"live", "demo"}
 DEMO_EXECUTION_ALLOWED_DEGRADED_REASONS = {
@@ -49,6 +56,14 @@ VALID_LANGUAGES = {"zh", "en"}
 
 class MonitorInputError(ValueError):
     """Raised when a monitor task cannot be safely normalized or evaluated."""
+
+
+class _MonitorAccountBindingError(MonitorInputError):
+    pass
+
+
+class _MonitorPreviewIntentConflict(MonitorInputError):
+    pass
 
 
 def _now_ms() -> int:
@@ -81,6 +96,22 @@ def _trader_script_command(script_name: str, *args: str) -> list[str]:
 def _run_json_command(command: list[str]) -> Any:
     completed = subprocess.run(command, text=True, capture_output=True, check=False)
     if completed.returncode != 0:
+        try:
+            failure = json.loads(completed.stdout)
+        except json.JSONDecodeError:
+            failure = None
+        if command[2:3] == ["confirm-order"]:
+            # Only the structured failure can establish whether a dispatched close was sent.
+            return failure if isinstance(failure, dict) and failure.get("ok") is False else None
+        if isinstance(failure, dict):
+            if failure.get("code") == "monitor_account_binding_mismatch":
+                raise _MonitorAccountBindingError("The confirmed monitor account binding changed. Confirm a new live monitor.")
+            if (
+                command[2:3] == ["preview-order"]
+                and failure.get("ok") is False
+                and failure.get("code") == _TRADER_INTENT_CONFLICT
+            ):
+                raise _MonitorPreviewIntentConflict("Trader could not reserve a manual intent for this preview.")
         detail = (completed.stderr or completed.stdout or "").strip()
         raise MonitorInputError(f"delegated command failed ({completed.returncode}): {detail}")
     try:
@@ -222,6 +253,8 @@ def normalize_task(raw_task: dict[str, Any], *, now_ms: int | None = None) -> di
     market = _normalize_market(raw_task.get("market"))
     trading_mode = _normalize_trading_mode(_required_string(raw_task, "trading_mode"))
     symbol = _required_string(raw_task, "symbol").upper()
+    if not symbol.replace("-", "").replace("/", "").replace(" ", "").replace("_", "").isalnum():
+        raise MonitorInputError("Unsupported symbol format.")
     position_side = _normalize_position_side(raw_task.get("position_side"))
     baseline = (
         _normalize_baseline(raw_task.get("baseline"))
@@ -254,6 +287,8 @@ def normalize_task(raw_task: dict[str, Any], *, now_ms: int | None = None) -> di
     }
     if baseline is not None:
         task["baseline"] = baseline
+    if "reporting_language" in raw_task:
+        task["reporting_language"] = _normalize_language(raw_task["reporting_language"])
 
     return task
 
@@ -291,7 +326,13 @@ def evaluate_pnl_task(task: dict[str, Any], positions: list[dict[str, Any]]) -> 
             "execution_delegate": "weex-trader-skill",
         }
 
-    pnl_value = _decimal_from_any(_first_present(target, ("unrealizePnl", "unrealizedPnl", "unrealized_pnl")), "unrealized_pnl")
+    position_id, exact_close_error = _exact_close_position_id(target, fixed_quantity="quantity" in normalized["action"])
+    if exact_close_error == SEPARATED_FIXED_QUANTITY_UNSUPPORTED:
+        return {"triggered": False, "reason": exact_close_error, "execution_delegate": "weex-trader-skill"}
+    pnl_raw = _first_present(target, ("unrealizePnl", "unrealizedPnl", "unrealized_pnl"))
+    pnl_value = _finite_snapshot_decimal(pnl_raw, "unrealized_pnl")
+    if pnl_value is None:
+        return {"triggered": False, "reason": "pnl_not_found", "execution_delegate": "weex-trader-skill"}
     threshold = Decimal(normalized["condition"]["threshold"])
     operator = normalized["condition"]["operator"]
     matched = _compare(pnl_value, operator, threshold)
@@ -304,8 +345,10 @@ def evaluate_pnl_task(task: dict[str, Any], positions: list[dict[str, Any]]) -> 
             "execution_delegate": "weex-trader-skill",
         }
 
-    quantity = normalized["action"].get("quantity") or _position_size(target)
-    position_id, exact_close_error = _exact_close_position_id(target, quantity)
+    fixed_quantity = normalized["action"].get("quantity")
+    quantity = fixed_quantity or _position_size(target)
+    if not _has_sufficient_close_quantity(target, fixed_quantity):
+        exact_close_error = "insufficient_close_quantity"
     if exact_close_error is not None:
         return {
             "triggered": False,
@@ -358,8 +401,11 @@ def evaluate_order_baseline_pnl_task(
             "execution_delegate": "weex-trader-skill",
         }
 
+    position_id, exact_close_error = _exact_close_position_id(target, fixed_quantity=True)
+    if exact_close_error == SEPARATED_FIXED_QUANTITY_UNSUPPORTED:
+        return {"triggered": False, "reason": exact_close_error, "execution_delegate": "weex-trader-skill"}
     current_price_raw = _current_price_for_position(target, account_payload)
-    if current_price_raw is None or str(current_price_raw).strip() == "":
+    if current_price_raw is None:
         return {
             "triggered": False,
             "reason": "price_not_found",
@@ -387,7 +433,8 @@ def evaluate_order_baseline_pnl_task(
             "execution_delegate": "weex-trader-skill",
         }
 
-    position_id, exact_close_error = _exact_close_position_id(target, baseline["quantity"])
+    if not _has_sufficient_close_quantity(target, baseline["quantity"]):
+        exact_close_error = "insufficient_close_quantity"
     if exact_close_error is not None:
         return {
             "triggered": False,
@@ -447,6 +494,7 @@ def prepare_confirmation(
         "confirmation_fingerprint": fingerprint,
     }
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         _ensure_can_write_draft_task(conn, task)
         _upsert_task(conn, task, updated_at_ms=rendered_at_ms)
         _store_confirmation(
@@ -483,6 +531,7 @@ def prepare_live_confirmation(
 
     task = normalize_task(raw_task, now_ms=rendered_at_ms)
     duration_seconds_float = _normalize_duration_seconds(duration_seconds)
+    reporting_interval = _normalize_reporting_interval_seconds(reporting_interval_seconds)
     with _connect() as conn:
         _ensure_can_write_draft_task(conn, task)
     live_position_confirmation = _collect_live_position_confirmation(
@@ -490,10 +539,12 @@ def prepare_live_confirmation(
         snapshot_at_ms=rendered_at_ms,
         language=resolved_language,
     )
+    if _monitor_account_binding(live_position_confirmation) is None:
+        raise _MonitorAccountBindingError("A bound Trader account is required for live monitor confirmation.")
     task["status"] = "draft"
     task["live_position_confirmation"] = live_position_confirmation
     task["live_run_duration_seconds"] = duration_seconds_float
-    reporting_interval = _normalize_reporting_interval_seconds(reporting_interval_seconds)
+    task["reporting_language"] = resolved_language
     agent_reporting = build_agent_reporting_metadata(task, interval_seconds=reporting_interval)
     reporting = agent_reporting["runtimes"]["codex"]
     task["codex_reporting"] = reporting
@@ -518,6 +569,7 @@ def prepare_live_confirmation(
         "agent_reporting": agent_reporting,
     }
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         _ensure_can_write_draft_task(conn, task)
         _upsert_task(conn, task, updated_at_ms=rendered_at_ms)
         _store_confirmation(
@@ -573,26 +625,38 @@ def confirm_task(
     return task
 
 
-def cancel_task(task_id: str, *, now_ms: int | None = None) -> dict[str, Any]:
+def cancel_task(
+    task_id: str, *, now_ms: int | None = None, cancel_reason: str = "monitor_cancelled_by_user",
+) -> dict[str, Any]:
     cancelled_at_ms = now_ms if now_ms is not None else _now_ms()
-    tasks = load_tasks()
-    for task in tasks:
-        if task.get("task_id") == task_id:
-            if task.get("status") in {"completed", "cancelled"}:
-                return task
-            task["status"] = "cancelled"
-            task["cancelled_at_ms"] = cancelled_at_ms
-            with _connect() as conn:
-                _upsert_task(conn, task, updated_at_ms=cancelled_at_ms)
-                _append_event(
-                    conn,
-                    task_id,
-                    "task_cancelled",
-                    {"status": "cancelled", "task": task},
-                    created_at_ms=cancelled_at_ms,
-                )
+    legacy = None
+    database = db_path()
+    if not database.exists():
+        legacy = next((task for task in load_tasks() if task.get("task_id") == task_id), None)
+        if not database.exists():
+            if legacy is None:
+                raise MonitorInputError(f"task_id not found: {task_id}")
+            if legacy.get("status") in {"completed", "cancelled"}:
+                return legacy
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT task_json FROM monitor_tasks WHERE task_id = ?", (task_id,)).fetchone()
+        task = json.loads(row["task_json"]) if row is not None else legacy
+        if task is None:
+            raise MonitorInputError(f"task_id not found: {task_id}")
+        if task.get("status") in {"completed", "cancelled"}:
             return task
-    raise MonitorInputError(f"task_id not found: {task_id}")
+        task["status"] = "cancelled"
+        task["cancelled_at_ms"] = cancelled_at_ms
+        task["cancel_reason"] = cancel_reason
+        if task.get("dispatch_started_at_ms") is not None:
+            task["cancel_notice"] = "The close was already authorized for dispatch. Check its exchange outcome."
+        _upsert_task(conn, task, updated_at_ms=cancelled_at_ms)
+        conn.execute("DELETE FROM monitor_confirmations WHERE task_id = ? AND used_at_ms IS NULL", (task_id,))
+        _append_event(
+            conn, task_id, "task_cancelled", {"status": "cancelled", "task": task}, created_at_ms=cancelled_at_ms,
+        )
+        return task
 
 
 def render_confirmation_text(
@@ -686,21 +750,29 @@ def render_confirmation_text(
         else:
             parts.append(f"运行时长: {_duration_label(float(duration_seconds))}")
 
-    reporting = raw_task.get("codex_reporting")
+    reporting = raw_task.get("agent_reporting", raw_task.get("codex_reporting"))
     if isinstance(reporting, dict) and reporting.get("enabled"):
-        interval_seconds = _normalize_codex_reporting_interval_seconds(reporting.get("interval_seconds"))
+        interval_seconds = _normalize_reporting_interval_seconds(reporting.get("interval_seconds"))
+        interval_label = _duration_label(float(interval_seconds), language=resolved_language)
         reporting_line = (
-            f"Status reporting: every {_duration_label(float(interval_seconds), language=resolved_language)} "
-            "via Codex thread heartbeat"
+            f"Status reporting: every {interval_label} if the current session supports scheduled reporting"
             if resolved_language == "en"
-            else f"状态汇报: 每 {_duration_label(float(interval_seconds))}，通过 Codex thread heartbeat"
+            else f"状态汇报: 每 {interval_label}（当前会话支持定期汇报时）"
         )
         parts.append(reporting_line)
 
+    action_label = _action_label(action, language=resolved_language, trading_mode=task["trading_mode"])
+    if position_snapshot is not None and _is_separated_position(position_snapshot) and not action.get("quantity"):
+        position_id = _snapshot_value(position_snapshot.get("position_id"), language=resolved_language)
+        action_label = (
+            f"Close the entire matched separated position by ID ({position_id}); the position and size must be rechecked."
+            if resolved_language == "en"
+            else f"按仓位 ID（{position_id}）全平匹配的分仓；提交前须复核仓位和数量。"
+        )
     if resolved_language == "en":
         parts.extend(
             [
-                f"Trigger action: {_action_label(action, language=resolved_language, trading_mode=task['trading_mode'])}",
+                f"Trigger action: {action_label}",
                 f"Callback: {task['callback']['type']}",
                 "After confirmation, the local monitor rule will be saved; account positions will be read and an order will be submitted only after you authorize the matching trading mode and real-trading access when applicable.",
                 f"If you confirm the monitor settings and authorization above, Reply: {reply_text}",
@@ -709,7 +781,7 @@ def render_confirmation_text(
     else:
         parts.extend(
             [
-                f"触发动作: {_action_label(action, trading_mode=task['trading_mode'])}",
+                f"触发动作: {action_label}",
                 f"回报位置: {task['callback']['type']}",
                 "确认后会先保存本地监控规则；只有在你授权使用真实盘或匹配的模拟盘后，才会读取仓位并在触发时提交委托。",
                 f"如果你确认上述监控设置与授权，请回复：{reply_text}",
@@ -771,7 +843,7 @@ def run_once_dry_run(
                 result,
                 purpose="dry-run-trigger",
             )
-        output["thread_report"] = render_thread_report(output)
+        output["thread_report"] = render_thread_report({**output, "trading_mode": task["trading_mode"]})
         with _connect() as conn:
             _append_event(
                 conn,
@@ -786,14 +858,10 @@ def run_once_dry_run(
                 updated_task["triggered_at_ms"] = evaluated_at_ms
                 updated_task["trigger_snapshot"] = result.get("trigger_snapshot", {})
                 updated_task["last_dry_run"] = True
-                _upsert_task(conn, updated_task, updated_at_ms=evaluated_at_ms)
-                _append_event(
-                    conn,
-                    task["task_id"],
-                    "dry_run_triggered",
-                    output,
-                    created_at_ms=evaluated_at_ms,
-                )
+                if _update_task_status(conn, updated_task, expected_status="active", now_ms=evaluated_at_ms):
+                    _append_event(
+                        conn, task["task_id"], "dry_run_triggered", output, created_at_ms=evaluated_at_ms,
+                    )
         results.append(output)
     return results
 
@@ -855,6 +923,7 @@ def run_live_loop(
     task_id: str | None = None,
     sleep_seconds: float | None = None,
     now_ms: int | None = None,
+    deadline_monotonic: float | None = None,
 ) -> dict[str, Any]:
     if not confirm_live and not confirm_demo:
         raise MonitorInputError("run-loop live mode requires --confirm-live or --confirm-demo")
@@ -873,6 +942,8 @@ def run_live_loop(
     iteration_outputs: list[dict[str, Any]] = []
     submitted_count = 0
     for index in range(iterations):
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            break
         evaluated_at_ms = now_ms + index if now_ms is not None else _now_ms()
         results = run_live_once(
             confirm_live=confirm_live,
@@ -880,7 +951,9 @@ def run_live_loop(
             task_id=task_id,
             now_ms=evaluated_at_ms,
         )
-        submitted_count += sum(1 for item in results if item.get("status") == "completed")
+        submitted_count += sum(
+            1 for item in results if item.get("status") == "completed" or item.get("mutating_request_submitted") is True
+        )
         iteration_outputs.append(
             {
                 "iteration": index + 1,
@@ -890,7 +963,11 @@ def run_live_loop(
         if not _has_active_pnl_tasks(task_id=task_id):
             break
         if effective_sleep_seconds and index + 1 < iterations:
-            time.sleep(effective_sleep_seconds)
+            delay = effective_sleep_seconds
+            if deadline_monotonic is not None:
+                delay = min(delay, deadline_monotonic - time.monotonic())
+            if delay > 0:
+                time.sleep(delay)
 
     return {
         "live": True,
@@ -916,6 +993,8 @@ def confirm_and_run_live_loop(
     now_ms: int | None = None,
 ) -> dict[str, Any]:
     duration_seconds_float = _normalize_duration_seconds(duration_seconds)
+    if reporting_interval_seconds is not None:
+        reporting_interval_seconds = _normalize_reporting_interval_seconds(reporting_interval_seconds)
     if sleep_seconds is not None and sleep_seconds < 0:
         raise MonitorInputError("sleep_seconds must be >= 0")
 
@@ -936,6 +1015,7 @@ def confirm_and_run_live_loop(
         requested["frequency_seconds"],
     )
 
+    deadline_monotonic = time.monotonic() + duration_seconds_float
     confirmed = confirm_task(
         raw_task,
         confirm_monitor=confirm_monitor,
@@ -949,14 +1029,25 @@ def confirm_and_run_live_loop(
         task_id=confirmed["task_id"],
         sleep_seconds=sleep_seconds,
         now_ms=now_ms,
+        deadline_monotonic=deadline_monotonic,
     )
     final_task = confirmed
+    iteration_budget_exhausted = loop_result["iterations_completed"] >= iterations
     if (
         loop_result.get("submitted_count") == 0
-        and loop_result.get("iterations_completed", 0) >= loop_result.get("iterations_requested", 0)
+        and (iteration_budget_exhausted or time.monotonic() >= deadline_monotonic)
         and _has_active_pnl_tasks(task_id=confirmed["task_id"])
     ):
-        final_task = cancel_task(confirmed["task_id"])
+        final_task = cancel_task(
+            confirmed["task_id"],
+            cancel_reason="monitor_iteration_budget_exhausted" if iteration_budget_exhausted else "monitor_duration_expired",
+        )
+    else:
+        current = _load_task_by_id(confirmed["task_id"])
+        if current is not None:
+            final_task = {**confirmed, "status": current["status"]}
+            if current["status"] == "cancelled" and (reason := current.get("cancel_reason")):
+                final_task["cancel_reason"] = reason
     agent_reporting = _agent_reporting_metadata_from_task(
         final_task,
         reporting_interval_seconds=reporting_interval_seconds,
@@ -1052,6 +1143,8 @@ def build_openclaw_reporting_metadata(raw_task: dict[str, Any], *, interval_seco
             interval_label,
             "--session",
             "current",
+            "--session-key",
+            "<current-session-key>",
             "--message",
             prompt,
         ],
@@ -1071,9 +1164,10 @@ def _build_status_reporting_prompt(raw_task: dict[str, Any], *, runtime_label: s
     task = normalize_task(raw_task)
     skill_root = Path(__file__).resolve().parents[1]
     task_id = task["task_id"]
-    environment_prefix = _environment_prefix_for_trading_mode(task["trading_mode"])
+    language = _normalize_language(raw_task.get("reporting_language"))
+    environment_prefix = _environment_prefix_for_trading_mode(task["trading_mode"], language=language)
     return (
-        f"Report WEEX monitor status for the current {runtime_label}.\n"
+        f"Report WEEX monitor status for the current {runtime_label} in {'English' if language == 'en' else 'Chinese'}.\n"
         f"Task id: {task_id}\n"
         f"Start the status report with this exact first line: {environment_prefix}\n"
         f"Internal trading_mode: {task['trading_mode']}\n"
@@ -1085,8 +1179,11 @@ def _build_status_reporting_prompt(raw_task: dict[str, Any], *, runtime_label: s
         "latest evaluated current_value, threshold, trigger state, and reason. If the latest "
         "events include exchange_response, live_order_result, close_order, or error details, "
         "include only sanitized summaries such as order id, client order id, status, reason, "
-        "and necessary error code or message; do not quote raw exchange responses, full close order JSON, "
-        "account snapshots, or position details. Do not output HTML entities or entity spellings for less-than, "
+        "or a known error code; do not quote raw exchange responses or errors, full close order JSON, "
+        "account snapshots, or position details. If a close was dispatched without a verified outcome, report "
+        "that submission is uncertain and requires review; say it was not sent only when there is a "
+        "confirmed not_sent outcome or the monitor never dispatched the close. "
+        "Do not output HTML entities or entity spellings for less-than, "
         "greater-than, or ampersand characters; render "
         "comparison operators as readable words in the response language, for example less than "
         "or 小于 for '<', greater than or 大于 for '>', greater than or equal to for '>=', and "
@@ -1138,7 +1235,7 @@ def _load_confirmed_active_task(
     raw_task: dict[str, Any],
     *,
     expected_task_type: str,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], int | None]:
     requested = normalize_task(raw_task)
     if requested["task_type"] != expected_task_type:
         raise MonitorInputError(f"confirmed live monitor requires {expected_task_type}")
@@ -1161,19 +1258,29 @@ def _load_confirmed_active_task(
             raise MonitorInputError(f"confirmed active monitor task is not {expected_task_type}")
         if _confirmation_fingerprint(stored_task) != _confirmation_fingerprint(requested):
             raise MonitorInputError("task details do not match the confirmed active monitor task")
+        confirmed_at_ms = stored_task.get("confirmed_at_ms")
         confirmation_row = conn.execute(
             """
-            SELECT 1
+            SELECT task_json, used_at_ms
             FROM monitor_confirmations
             WHERE task_id = ? AND task_hash = ? AND used_at_ms IS NOT NULL
+              AND (? IS NULL OR used_at_ms = ?)
+            ORDER BY used_at_ms DESC, created_at_ms DESC
+            LIMIT 1
             """,
-            (stored_task["task_id"], _confirmation_fingerprint(stored_task)),
+            (stored_task["task_id"], _confirmation_fingerprint(stored_task), confirmed_at_ms, confirmed_at_ms),
         ).fetchone()
         if confirmation_row is None:
             raise MonitorInputError(
                 "confirmed active monitor task was not found or is no longer active"
             )
-    return stored_task
+        rendered_task = json.loads(confirmation_row["task_json"])
+        _require_confirmed_position_binding(stored_task, rendered_task)
+        expires_at_ms = None
+        if _confirmed_live_account_binding(stored_task) is not None:
+            duration = _normalize_duration_seconds(rendered_task.get("live_run_duration_seconds"))
+            expires_at_ms = confirmation_row["used_at_ms"] + math.ceil(Decimal(str(duration)) * 1000)
+    return stored_task, expires_at_ms
 
 
 def run_live_once(
@@ -1188,23 +1295,28 @@ def run_live_once(
     if confirm_live and confirm_demo:
         raise MonitorInputError("run-live-once accepts only one matching confirmation flag")
     evaluated_at_ms = now_ms if now_ms is not None else _now_ms()
+    started_monotonic = time.monotonic()
+
+    def current_ms() -> int:
+        return evaluated_at_ms + int((time.monotonic() - started_monotonic) * 1000)
+
     outputs: list[dict[str, Any]] = []
     claimed_position_buckets: set[tuple[str, str, str, str, str]] = set()
 
-    for task in load_tasks():
-        if task.get("status") != "active":
-            continue
-        if task_id is not None and task.get("task_id") != task_id:
-            continue
-        if task.get("task_type") not in PNL_MONITOR_TASK_TYPES:
-            continue
-        normalized_for_auth = normalize_task(task)
+    selected = [
+        task for task in load_tasks()
+        if task.get("status") == "active"
+        and (task_id is None or task.get("task_id") == task_id)
+        and task.get("task_type") in PNL_MONITOR_TASK_TYPES
+    ]
+    for task in selected:
         _validate_execution_authorization(
-            normalized_for_auth["trading_mode"],
+            normalize_task(task)["trading_mode"],
             confirm_live=confirm_live,
             confirm_demo=confirm_demo,
             command_name="run-live-once",
         )
+    for task in selected:
         position_bucket = _position_execution_key(task)
         if position_bucket in claimed_position_buckets:
             current_task = _load_task_by_id(str(task["task_id"])) or task
@@ -1224,7 +1336,7 @@ def run_live_once(
             )
             continue
         try:
-            task = _load_confirmed_active_task(task, expected_task_type=normalized_for_auth["task_type"])
+            task, expires_at_ms = _load_confirmed_active_task(task, expected_task_type=task["task_type"])
         except MonitorInputError as exc:
             outputs.append(
                 _mark_task_review_required(
@@ -1233,11 +1345,35 @@ def run_live_once(
                     detail=str(exc),
                     event_type="live_order_failed",
                     now_ms=evaluated_at_ms,
+                    only_if_active=True,
                 )
             )
             continue
 
-        first_payload = _collect_live_account_payload(task)
+        if expired_output := _stop_expired_live_task(task, expires_at_ms, now_ms=current_ms()):
+            outputs.append(expired_output)
+            continue
+
+        account_binding = _confirmed_live_account_binding(task)
+        if account_binding is None or expires_at_ms is None:
+            outputs.append(_mark_task_review_required(
+                task, reason="monitor_account_confirmation_required",
+                detail="Confirm a new live monitor for this account.",
+                event_type="live_order_failed", now_ms=evaluated_at_ms, only_if_active=True,
+            ))
+            continue
+        profile_reference, account_digest = account_binding
+        try:
+            first_payload = _collect_live_account_payload(task)
+        except _MonitorAccountBindingError as exc:
+            outputs.append(_mark_task_review_required(
+                task, reason="monitor_account_binding_changed", detail=str(exc),
+                event_type="live_order_failed", now_ms=evaluated_at_ms, only_if_active=True,
+            ))
+            continue
+        if expired_output := _stop_expired_live_task(task, expires_at_ms, now_ms=current_ms()):
+            outputs.append(expired_output)
+            continue
         first_blocker = _live_payload_blocker(first_payload)
         if first_blocker is not None:
             output = _live_not_executed_output(task, first_blocker)
@@ -1245,12 +1381,8 @@ def run_live_once(
             outputs.append(output)
             continue
 
-        first_result = evaluate_monitor_task(
-            task,
-            _positions_from_account_payload(first_payload),
-            account_payload=first_payload,
-        )
-        if not first_result.get("triggered"):
+        first_result = _evaluate_live_monitor_task(task, first_payload)
+        if not first_result.get("triggered") and first_result.get("reason") != SEPARATED_FIXED_QUANTITY_UNSUPPORTED:
             output = {
                 "task_id": task["task_id"],
                 "status": "active",
@@ -1261,25 +1393,42 @@ def run_live_once(
             outputs.append(output)
             continue
 
-        recheck_payload = _collect_live_account_payload(task)
-        recheck_blocker = _live_payload_blocker(recheck_payload)
-        if recheck_blocker is not None:
-            output = _live_not_executed_output(task, f"revalidation_{recheck_blocker}")
-            _append_live_event(task["task_id"], "live_revalidation_failed", output, evaluated_at_ms)
-            outputs.append(output)
+        recheck_result = first_result
+        if first_result.get("triggered"):
+            try:
+                recheck_payload = _collect_live_account_payload(task)
+            except _MonitorAccountBindingError as exc:
+                outputs.append(_mark_task_review_required(
+                    task, reason="monitor_account_binding_changed", detail=str(exc),
+                    event_type="live_order_failed", now_ms=evaluated_at_ms, only_if_active=True,
+                ))
+                continue
+            if expired_output := _stop_expired_live_task(task, expires_at_ms, now_ms=current_ms()):
+                outputs.append(expired_output)
+                continue
+            recheck_blocker = _live_payload_blocker(recheck_payload)
+            if recheck_blocker is not None:
+                output = _live_not_executed_output(task, f"revalidation_{recheck_blocker}")
+                _append_live_event(task["task_id"], "live_revalidation_failed", output, evaluated_at_ms)
+                outputs.append(output)
+                continue
+            recheck_result = _evaluate_live_monitor_task(task, recheck_payload)
+        if recheck_result.get("reason") == SEPARATED_FIXED_QUANTITY_UNSUPPORTED:
+            outputs.append(_mark_task_review_required(
+                task,
+                reason=SEPARATED_FIXED_QUANTITY_UNSUPPORTED,
+                detail=SEPARATED_FIXED_QUANTITY_DETAIL,
+                event_type="live_order_failed",
+                now_ms=evaluated_at_ms,
+                only_if_active=True,
+            ))
             continue
-
-        recheck_result = evaluate_monitor_task(
-            task,
-            _positions_from_account_payload(recheck_payload),
-            account_payload=recheck_payload,
-        )
         if not recheck_result.get("triggered"):
             output = {
                 "task_id": task["task_id"],
                 "status": "active",
                 "result": recheck_result,
-                "thread_report": "WEEX monitor live trigger revalidation did not match; no live close order was submitted.",
+                "thread_report": render_live_thread_report(task, recheck_result, None),
             }
             _append_live_event(task["task_id"], "live_revalidation_failed", output, evaluated_at_ms)
             outputs.append(output)
@@ -1288,9 +1437,12 @@ def run_live_once(
         close_order = dict(recheck_result["close_order"])
         if close_order.get("position_id") in (None, ""):
             close_order["new_client_order_id"] = _live_client_order_id(task["task_id"])
-        if not claim_task_for_execution(task, now_ms=evaluated_at_ms):
-            output = _live_not_executed_output(task, "execution_already_claimed")
-            _append_live_event(task["task_id"], "live_execution_skipped", output, evaluated_at_ms)
+        if not claim_task_for_execution(task, current_ms=current_ms, expires_at_ms=expires_at_ms):
+            current = _load_task_by_id(task["task_id"]) or task
+            output = _live_not_executed_output(
+                current, current.get("cancel_reason") or "execution_already_claimed", status=current["status"],
+            )
+            _append_live_event(task["task_id"], "live_execution_skipped", output, current_ms())
             outputs.append(output)
             continue
         claimed_position_buckets.add(position_bucket)
@@ -1300,7 +1452,11 @@ def run_live_once(
                     "weex_trade_guard.py",
                     "preview-order",
                     "--profile",
-                    task["profile"],
+                    profile_reference,
+                    "--account-binding",
+                    account_digest,
+                    "--monitor-deadline-ms",
+                    str(expires_at_ms),
                     "--market",
                     task["market"],
                     "--trading-mode",
@@ -1314,6 +1470,11 @@ def run_live_once(
             )
             intent_id = _required_delegate_field(preview, "intent_id")
             risk_signature = _required_delegate_field(preview, "risk_signature")
+        except _MonitorPreviewIntentConflict:
+            outputs.append(_release_live_preview_conflict(
+                task, current_ms=current_ms, expires_at_ms=expires_at_ms,
+            ))
+            continue
         except MonitorInputError as exc:
             outputs.append(
                 _mark_task_review_required(
@@ -1323,9 +1484,29 @@ def run_live_once(
                     event_type="live_order_failed",
                     now_ms=evaluated_at_ms,
                     extra={"result": recheck_result, "close_order": close_order},
+                    claim_position_peers=True,
                 )
             )
             continue
+        dispatch_task = _start_live_dispatch(task["task_id"], current_ms=current_ms, expires_at_ms=expires_at_ms)
+        if dispatch_task is None:
+            current = _load_task_by_id(task["task_id"])
+            output = _live_not_executed_output(
+                current or task, (current or {}).get("cancel_reason") or "monitor_no_longer_active",
+                status=current["status"] if current is not None else "skipped",
+            )
+            try:
+                _run_json_command(_trader_script_command(
+                    "weex_trade_guard.py", "discard-preview", "--intent-id", intent_id,
+                    "--risk-signature", risk_signature, "--pretty",
+                ))
+            except MonitorInputError as exc:
+                output["preview_discard_error"] = str(exc)
+                output["intent_id"] = intent_id
+            _append_live_event(task["task_id"], "live_execution_skipped", output, current_ms())
+            outputs.append(output)
+            continue
+        task = dispatch_task
         try:
             raw_exchange_response = _run_json_command(
                 _trader_script_command(
@@ -1341,16 +1522,31 @@ def run_live_once(
                     "--pretty",
                 )
             )
-            exchange_response = _exchange_response_summary(raw_exchange_response)
-        except MonitorInputError as exc:
+        except (MonitorInputError, OSError, UnicodeError, subprocess.SubprocessError):
+            raw_exchange_response = None
+
+        exchange_response = _confirmed_close_receipt(
+            raw_exchange_response,
+            position_id=_position_identity(close_order, "position_id"),
+            client_order_id=_position_identity(close_order, "new_client_order_id"),
+        )
+        if exchange_response is None:
+            submission_outcome, evidence = _close_submission_failure(raw_exchange_response)
+            extra = {"preview": {"intent_id": intent_id}, "result": recheck_result, "close_order": close_order}
+            if evidence:
+                extra["confirm_response"] = evidence
             outputs.append(
                 _mark_task_review_required(
                     task,
                     reason="live_order_confirm_failed",
-                    detail=str(exc),
+                    detail=(
+                        "Trader confirmed that no close order was sent."
+                        if submission_outcome == "not_sent" else "Trader did not confirm the close order outcome."
+                    ),
                     event_type="live_order_failed",
-                    now_ms=evaluated_at_ms,
-                    extra={"preview": preview, "result": recheck_result, "close_order": close_order},
+                    now_ms=current_ms(),
+                    extra=extra,
+                    submission_outcome=submission_outcome,
                 )
             )
             continue
@@ -1360,12 +1556,14 @@ def run_live_once(
             "result": recheck_result,
             "close_order": close_order,
             "exchange_response": exchange_response,
+            "mutating_request_submitted": True,
             "thread_report": render_live_thread_report(task, recheck_result, exchange_response),
         }
         updated_task = dict(task)
         updated_task["status"] = "completed"
         updated_task["triggered_at_ms"] = evaluated_at_ms
-        updated_task["completed_at_ms"] = evaluated_at_ms
+        completed_at_ms = current_ms()
+        updated_task["completed_at_ms"] = completed_at_ms
         updated_task["trigger_snapshot"] = recheck_result.get("trigger_snapshot", {})
         updated_task["close_order"] = close_order
         updated_task["exchange_response"] = exchange_response
@@ -1373,8 +1571,10 @@ def run_live_once(
             _append_event(conn, task["task_id"], "live_evaluated", {"result": first_result}, created_at_ms=evaluated_at_ms)
             _append_event(conn, task["task_id"], "live_triggered", {"result": recheck_result}, created_at_ms=evaluated_at_ms)
             _append_event(conn, task["task_id"], "live_order_previewed", {"preview": preview, "close_order": close_order}, created_at_ms=evaluated_at_ms)
-            _upsert_task(conn, updated_task, updated_at_ms=evaluated_at_ms)
-            _append_event(conn, task["task_id"], "live_order_submitted", output, created_at_ms=evaluated_at_ms)
+            if not _update_task_status(conn, updated_task, expected_status="executing", now_ms=completed_at_ms):
+                row = conn.execute("SELECT status FROM monitor_tasks WHERE task_id = ?", (task["task_id"],)).fetchone()
+                output["status"] = row["status"] if row is not None else "skipped"
+            _append_event(conn, task["task_id"], "live_order_submitted", output, created_at_ms=completed_at_ms)
         outputs.append(output)
     return outputs
 
@@ -1386,85 +1586,121 @@ def _required_delegate_field(payload: dict[str, Any], key: str) -> str:
     return str(value).strip()
 
 
-def claim_task_for_execution(raw_task: dict[str, Any], *, now_ms: int | None = None) -> bool:
+def _update_task_status(
+    conn: sqlite3.Connection, task: dict[str, Any], *, expected_status: str, now_ms: int,
+) -> bool:
+    return conn.execute(
+        """
+        UPDATE monitor_tasks SET status = ?, updated_at_ms = ?, task_json = ?
+        WHERE task_id = ? AND status = ?
+        """,
+        (
+            task["status"], now_ms, json.dumps(task, ensure_ascii=False, sort_keys=True),
+            task["task_id"], expected_status,
+        ),
+    ).rowcount == 1
+
+
+def _expire_live_task(conn: sqlite3.Connection, task: dict[str, Any], *, now_ms: int) -> dict[str, Any] | None:
+    expired = {**task, "status": "cancelled", "cancelled_at_ms": now_ms, "cancel_reason": "monitor_duration_expired"}
+    if not _update_task_status(conn, expired, expected_status=task["status"], now_ms=now_ms):
+        return None
+    _append_event(conn, task["task_id"], "task_cancelled", {"status": "cancelled", "task": expired}, created_at_ms=now_ms)
+    return expired
+
+
+def _stop_expired_live_task(
+    task: dict[str, Any], expires_at_ms: int | None, *, now_ms: int,
+) -> dict[str, Any] | None:
+    if expires_at_ms is None or now_ms < expires_at_ms:
+        return None
+    with _connect() as conn:
+        expired = _expire_live_task(conn, task, now_ms=now_ms)
+    current = expired or _load_task_by_id(task["task_id"]) or task
+    reason = "monitor_duration_expired"
+    if current["status"] == "cancelled":
+        reason = current.get("cancel_reason") or "monitor_no_longer_active"
+    return _live_not_executed_output(current, reason, status=current["status"])
+
+
+def _start_live_dispatch(
+    task_id: str, *, current_ms: Callable[[], int], expires_at_ms: int | None,
+) -> dict[str, Any] | None:
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT task_json FROM monitor_tasks WHERE task_id = ? AND status = 'executing'", (task_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        task = json.loads(row["task_json"])
+        if task.get("dispatch_started_at_ms") is not None:
+            return None
+        now_ms = current_ms()
+        if expires_at_ms is not None and now_ms >= expires_at_ms:
+            _expire_live_task(conn, task, now_ms=now_ms)
+            return None
+        task["dispatch_started_at_ms"] = now_ms
+        if _update_task_status(conn, task, expected_status="executing", now_ms=now_ms):
+            _mark_position_peers_review_required(conn, task, now_ms=now_ms)
+            return task
+        return None
+
+
+def _release_live_preview_conflict(
+    task: dict[str, Any], *, current_ms: Callable[[], int], expires_at_ms: int,
+) -> dict[str, Any]:
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT task_json FROM monitor_tasks WHERE task_id = ?", (task["task_id"],),
+        ).fetchone()
+        now_ms = current_ms()
+        status = "skipped"
+        reason = "monitor_no_longer_active"
+        if row is not None:
+            task = json.loads(row["task_json"])
+            status = task["status"]
+            reason = task.get("cancel_reason") or reason
+            if status == "executing" and task.get("dispatch_started_at_ms") is None:
+                if now_ms >= expires_at_ms:
+                    if expired := _expire_live_task(conn, task, now_ms=now_ms):
+                        status = expired["status"]
+                        reason = expired["cancel_reason"]
+                else:
+                    released = {**task, "status": "active"}
+                    released.pop("executing_at_ms", None)
+                    if _update_task_status(conn, released, expected_status="executing", now_ms=now_ms):
+                        status = "active"
+                        reason = _TRADER_INTENT_CONFLICT
+        output = _live_not_executed_output(task, reason, status=status)
+        output["result"]["delegate_error_code"] = _TRADER_INTENT_CONFLICT
+        _append_event(conn, task["task_id"], "live_execution_skipped", output, created_at_ms=now_ms)
+        return output
+
+
+def claim_task_for_execution(
+    raw_task: dict[str, Any], *, now_ms: int | None = None,
+    current_ms: Callable[[], int] | None = None, expires_at_ms: int | None = None,
+) -> bool:
     claimed_at_ms = now_ms if now_ms is not None else _now_ms()
     task = _merge_normalized_task(raw_task, now_ms=claimed_at_ms)
     executing_task = dict(task)
     executing_task["status"] = "executing"
     executing_task["executing_at_ms"] = claimed_at_ms
     with _connect() as conn:
-        cursor = conn.execute(
-            """
-            UPDATE monitor_tasks
-            SET status = ?, updated_at_ms = ?, task_json = ?
-            WHERE task_id = ? AND status = 'active'
-            """,
-            (
-                "executing",
-                claimed_at_ms,
-                json.dumps(executing_task, ensure_ascii=False, sort_keys=True),
-                task["task_id"],
-            ),
-        )
-        if cursor.rowcount != 1:
+        conn.execute("BEGIN IMMEDIATE")
+        if current_ms is not None and expires_at_ms is not None:
+            claimed_at_ms = current_ms()
+            if claimed_at_ms >= expires_at_ms:
+                _expire_live_task(conn, task, now_ms=claimed_at_ms)
+                return False
+            executing_task["executing_at_ms"] = claimed_at_ms
+        # A pending preview reserves the bucket without disabling peers before a send is possible.
+        if _position_execution_peers(conn, task, status="executing"):
             return False
-        duplicate_rows = conn.execute(
-            """
-            SELECT task_json
-            FROM monitor_tasks
-            WHERE task_id <> ?
-              AND status = 'active'
-              AND task_type IN (?, ?)
-              AND profile = ?
-              AND symbol = ?
-              AND position_side = ?
-            ORDER BY created_at_ms, task_id
-            """,
-            (
-                task["task_id"],
-                POSITION_PNL_MONITOR,
-                ORDER_BASELINE_PNL_MONITOR,
-                task["profile"],
-                task["symbol"],
-                task["position_side"],
-            ),
-        ).fetchall()
-        for row in duplicate_rows:
-            duplicate_task = _merge_normalized_task(
-                json.loads(row["task_json"]),
-                now_ms=claimed_at_ms,
-            )
-            if duplicate_task["trading_mode"] != task["trading_mode"]:
-                continue
-            duplicate_task["status"] = "review_required"
-            duplicate_task["review_required_at_ms"] = claimed_at_ms
-            duplicate_task["last_failure"] = {
-                "reason": "position_execution_already_claimed",
-                "detail": (
-                    "another active monitor for this profile/symbol/position_side "
-                    f"was claimed by {task['task_id']}"
-                ),
-            }
-            result = {
-                "triggered": False,
-                "reason": "position_execution_already_claimed",
-                "detail": duplicate_task["last_failure"]["detail"],
-                "execution_delegate": "weex-trader-skill",
-            }
-            output = {
-                "task_id": duplicate_task["task_id"],
-                "status": "review_required",
-                "result": result,
-                "thread_report": render_live_thread_report(duplicate_task, result, None),
-            }
-            _upsert_task(conn, duplicate_task, updated_at_ms=claimed_at_ms)
-            _append_event(
-                conn,
-                duplicate_task["task_id"],
-                "live_execution_skipped",
-                output,
-                created_at_ms=claimed_at_ms,
-            )
+        if not _update_task_status(conn, executing_task, expected_status="active", now_ms=claimed_at_ms):
+            return False
         _append_event(
             conn,
             task["task_id"],
@@ -1475,6 +1711,47 @@ def claim_task_for_execution(raw_task: dict[str, Any], *, now_ms: int | None = N
     return True
 
 
+def _position_execution_peers(
+    conn: sqlite3.Connection, task: dict[str, Any], *, status: str,
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT task_json
+        FROM monitor_tasks
+        WHERE task_id <> ?
+          AND status = ?
+          AND task_type IN (?, ?)
+          AND symbol = ?
+          AND position_side = ?
+        ORDER BY created_at_ms, task_id
+        """,
+        (
+            task["task_id"], status, POSITION_PNL_MONITOR, ORDER_BASELINE_PNL_MONITOR,
+            task["symbol"], task["position_side"],
+        ),
+    ).fetchall()
+    key = _position_execution_key(task)
+    peers = [json.loads(row["task_json"]) for row in rows]
+    return [peer for peer in peers if _position_execution_key(peer) == key]
+
+
+def _mark_position_peers_review_required(
+    conn: sqlite3.Connection, task: dict[str, Any], *, now_ms: int,
+) -> None:
+    for peer in _position_execution_peers(conn, task, status="active"):
+        peer["status"] = "review_required"
+        peer["review_required_at_ms"] = now_ms
+        reason = "position_execution_already_claimed"
+        detail = (
+            "another active monitor for this account, symbol, and position side "
+            f"was claimed by {task['task_id']}"
+        )
+        peer["last_failure"] = {"reason": reason, "detail": detail}
+        if _update_task_status(conn, peer, expected_status="active", now_ms=now_ms):
+            output = _live_not_executed_output(peer, reason, status="review_required", detail=detail)
+            _append_event(conn, peer["task_id"], "live_execution_skipped", output, created_at_ms=now_ms)
+
+
 def _mark_task_review_required(
     raw_task: dict[str, Any],
     *,
@@ -1483,6 +1760,9 @@ def _mark_task_review_required(
     event_type: str,
     now_ms: int,
     extra: dict[str, Any] | None = None,
+    only_if_active: bool = False,
+    claim_position_peers: bool = False,
+    submission_outcome: str | None = None,
 ) -> dict[str, Any]:
     task = _merge_normalized_task(raw_task, now_ms=now_ms)
     task["status"] = "review_required"
@@ -1497,6 +1777,9 @@ def _mark_task_review_required(
         "detail": detail,
         "execution_delegate": "weex-trader-skill",
     }
+    if submission_outcome is not None:
+        result["submission_outcome"] = submission_outcome
+        task["last_failure"]["submission_outcome"] = submission_outcome
     output: dict[str, Any] = {
         "task_id": task["task_id"],
         "status": "review_required",
@@ -1507,7 +1790,20 @@ def _mark_task_review_required(
         output["delegate_context"] = extra
         task["last_failure"]["extra"] = extra
     with _connect() as conn:
-        _upsert_task(conn, task, updated_at_ms=now_ms)
+        expected_status = "active" if only_if_active else "executing"
+        if _update_task_status(conn, task, expected_status=expected_status, now_ms=now_ms):
+            if claim_position_peers:
+                _mark_position_peers_review_required(conn, task, now_ms=now_ms)
+        else:
+            row = conn.execute(
+                "SELECT status, task_json FROM monitor_tasks WHERE task_id = ?", (task["task_id"],),
+            ).fetchone()
+            if only_if_active:
+                return _live_not_executed_output(
+                    json.loads(row["task_json"]) if row is not None else task,
+                    "monitor_no_longer_active", status=row["status"] if row is not None else "skipped",
+                )
+            output["status"] = row["status"] if row is not None else "skipped"
         _append_event(conn, task["task_id"], event_type, output, created_at_ms=now_ms)
     return output
 
@@ -1545,12 +1841,16 @@ def _has_active_pnl_tasks(*, task_id: str | None = None) -> bool:
 
 
 def _collect_live_account_payload(task: dict[str, Any]) -> dict[str, Any]:
+    expected = _confirmed_live_account_binding(task)
+    profile_reference = expected[0] if expected is not None else str(task["profile"])
+    binding_args = ("--account-binding", expected[1]) if expected is not None else ("--bind-account",)
     payload = _run_json_command(
         _trader_script_command(
             "weex_trade_data_aggregator.py",
             "collect-account-risk",
             "--profile",
-            str(task["profile"]),
+            profile_reference,
+            *binding_args,
             "--market",
             str(task["market"]),
             "--trading-mode",
@@ -1562,6 +1862,8 @@ def _collect_live_account_payload(task: dict[str, Any]) -> dict[str, Any]:
     )
     if not isinstance(payload, dict):
         raise MonitorInputError("account-risk payload must be a JSON object")
+    if expected is not None and _monitor_account_binding(payload) != expected:
+        raise _MonitorAccountBindingError("The monitor account changed or could not be verified. Confirm a new live monitor.")
     return payload
 
 
@@ -1570,6 +1872,88 @@ def _positions_from_account_payload(payload: dict[str, Any]) -> list[dict[str, A
     if not isinstance(positions, list):
         raise MonitorInputError("account-risk payload positions must be a JSON array")
     return [item for item in positions if isinstance(item, dict)]
+
+
+def _monitor_account_binding(payload: dict[str, Any]) -> tuple[str, str] | None:
+    profile = payload.get("profile_reference")
+    binding = payload.get("account_binding")
+    if (
+        isinstance(profile, str) and profile
+        and isinstance(binding, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", binding) is not None
+    ):
+        return profile, binding
+    return None
+
+
+def _confirmed_live_account_binding(task: dict[str, Any]) -> tuple[str, str] | None:
+    snapshot = task.get("live_position_confirmation")
+    return _monitor_account_binding(snapshot) if isinstance(snapshot, dict) else None
+
+
+def _confirmed_live_position_id(task: dict[str, Any]) -> str | None:
+    snapshot = task.get("live_position_confirmation")
+    return _position_identity(snapshot, "position_id") if isinstance(snapshot, dict) else None
+
+
+def _confirmed_live_position_scope(task: dict[str, Any]) -> str | None:
+    snapshot = task.get("live_position_confirmation")
+    if isinstance(snapshot, dict):
+        if _is_separated_position(snapshot):
+            return "position"
+        if "position_mode" in snapshot:
+            return "direction"
+    return None
+
+
+def _require_confirmed_position_binding(task: dict[str, Any], rendered_task: dict[str, Any]) -> None:
+    if _confirmed_live_position_id(task) != _confirmed_live_position_id(rendered_task):
+        raise MonitorInputError("task does not match the confirmed position ID")
+    if _confirmed_live_position_scope(task) != _confirmed_live_position_scope(rendered_task):
+        raise MonitorInputError("task does not match the confirmed position scope")
+    if _confirmed_live_account_binding(task) != _confirmed_live_account_binding(rendered_task):
+        raise _MonitorAccountBindingError("task does not match the confirmed monitor account binding")
+
+
+def _evaluate_live_monitor_task(
+    task: dict[str, Any], account_payload: dict[str, Any]
+) -> dict[str, Any]:
+    positions = _positions_from_account_payload(account_payload)
+    expected_id = _confirmed_live_position_id(task)
+    if expected_id is not None:
+        if task["task_type"] == ORDER_BASELINE_PNL_MONITOR:
+            target, binding_error = _resolve_order_baseline_position(task, positions)
+            if binding_error == SEPARATED_FIXED_QUANTITY_UNSUPPORTED:
+                return evaluate_monitor_task(task, positions, account_payload=account_payload)
+        else:
+            target = _find_position(task, positions)
+        if target is not None and "quantity" in task["action"]:
+            _, close_error = _exact_close_position_id(target, fixed_quantity=True)
+            if close_error == SEPARATED_FIXED_QUANTITY_UNSUPPORTED:
+                return evaluate_monitor_task(task, positions, account_payload=account_payload)
+        if target is None or _position_identity(target, "position_id", "positionId", "id") != expected_id:
+            return {
+                "triggered": False,
+                "reason": "confirmed_position_changed",
+                "execution_delegate": "weex-trader-skill",
+            }
+    result = evaluate_monitor_task(task, positions, account_payload=account_payload)
+    close_order = result.get("close_order", {})
+    close_id = close_order.get("position_id")
+    if close_id not in (None, expected_id):
+        return {
+            "triggered": False,
+            "reason": "separated_position_confirmation_required",
+            "execution_delegate": "weex-trader-skill",
+        }
+    confirmed_scope = _confirmed_live_position_scope(task)
+    close_scope = "position" if close_id is not None else "direction"
+    if result.get("triggered") and confirmed_scope is not None and confirmed_scope != close_scope:
+        return {
+            "triggered": False,
+            "reason": "confirmed_position_scope_changed",
+            "execution_delegate": "weex-trader-skill",
+        }
+    return result
 
 
 def _collect_live_position_confirmation(
@@ -1588,18 +1972,33 @@ def _collect_live_position_confirmation(
     else:
         target = _find_position(task, positions)
         binding_error = None if target is not None else "position_not_found"
+    if binding_error == SEPARATED_FIXED_QUANTITY_UNSUPPORTED:
+        raise MonitorInputError(SEPARATED_FIXED_QUANTITY_DETAIL)
     if binding_error is not None or target is None:
         raise MonitorInputError(
             f"live position confirmation failed: {binding_error or 'position_not_found'}"
         )
+    _, close_error = _exact_close_position_id(target, fixed_quantity="quantity" in task["action"])
+    if close_error == SEPARATED_FIXED_QUANTITY_UNSUPPORTED:
+        raise MonitorInputError(SEPARATED_FIXED_QUANTITY_DETAIL)
+    if close_error is not None:
+        raise MonitorInputError(f"live position confirmation failed: {close_error}")
+    fixed_quantity = task["action"].get("quantity")
+    if fixed_quantity and not _has_sufficient_close_quantity(target, fixed_quantity):
+        raise MonitorInputError("live position confirmation failed: insufficient_close_quantity")
 
-    return _position_snapshot_for_task(
+    snapshot = _position_snapshot_for_task(
         task,
         target,
         account_payload=payload,
         snapshot_at_ms=snapshot_at_ms,
         language=language,
     )
+    binding = _monitor_account_binding(payload)
+    if binding is None:
+        raise _MonitorAccountBindingError("A bound Trader account is required for live monitor confirmation.")
+    snapshot.update(profile_reference=binding[0], account_binding=binding[1])
+    return snapshot
 
 
 def _position_snapshot_for_task(
@@ -1617,6 +2016,7 @@ def _position_snapshot_for_task(
         "position_side": task["position_side"],
         "quantity": quantity,
         "position_id": _position_identity(position, "position_id", "positionId", "id"),
+        "position_mode": _first_present(position, ("position_mode", "positionMode", "separatedMode")),
         "separated_open_order_id": _position_identity(
             position,
             "separated_open_order_id",
@@ -1627,10 +2027,7 @@ def _position_snapshot_for_task(
         "leverage": _snapshot_value(_first_present(position, ("leverage",)), language=resolved_language),
         "margin_type": _snapshot_value(_first_present(position, ("margin_type", "marginType")), language=resolved_language),
         "available_quantity": _snapshot_value(
-            _first_present(
-                position,
-                ("available_quantity", "availableQuantity", "availableQty", "availQty", "available"),
-            ),
+            _first_present(position, _AVAILABLE_QUANTITY_KEYS),
             language=resolved_language,
         ),
         "liquidation_price": _snapshot_value(
@@ -1654,7 +2051,7 @@ def _position_snapshot_for_task(
         "confirmation_snapshot_time": _snapshot_time_label(snapshot_at_ms, language=resolved_language),
     }
     pnl_value = _first_present(position, ("unrealizePnl", "unrealizedPnl", "unrealized_pnl"))
-    if pnl_value is not None and str(pnl_value).strip() != "":
+    if _finite_snapshot_decimal(pnl_value, "unrealized_pnl") is not None:
         snapshot["unrealized_pnl"] = str(pnl_value).strip()
     condition_snapshot = _condition_snapshot_for_task(
         task,
@@ -1682,9 +2079,11 @@ def _condition_snapshot_for_task(
             position,
             ("unrealizePnl", "unrealizedPnl", "unrealized_pnl"),
         )
+        if _finite_snapshot_decimal(current_value, "unrealized_pnl") is None:
+            return None
     elif metric == "baseline_unrealized_pnl":
         current_price_raw = _current_price_for_position(position, account_payload)
-        if current_price_raw is None or str(current_price_raw).strip() == "":
+        if current_price_raw is None:
             current_value = None
         else:
             baseline = task["baseline"]
@@ -1720,16 +2119,13 @@ def _entry_price_for_position(position: dict[str, Any]) -> Any:
         ),
     )
     if direct_value is not None:
-        return direct_value
+        return direct_value if _finite_snapshot_decimal(direct_value, "entry_price") is not None else None
 
     open_value = _first_present(position, ("open_value", "openValue"))
     quantity_value = _first_present(position, ("size", "quantity", "qty"))
-    try:
-        opening_notional = _decimal_from_any(open_value, "position.open_value")
-        quantity = _decimal_from_any(quantity_value, "position.quantity")
-    except MonitorInputError:
-        return None
-    if quantity <= 0:
+    opening_notional = _finite_snapshot_decimal(open_value, "position.open_value")
+    quantity = _finite_snapshot_decimal(quantity_value, "position.quantity")
+    if opening_notional is None or quantity is None or quantity <= 0:
         return None
     return str(opening_notional / quantity)
 
@@ -1738,18 +2134,18 @@ def _current_price_for_position(
     position: dict[str, Any],
     account_payload: dict[str, Any] | None,
 ) -> Any:
-    position_value = _first_present(
-        position,
-        ("mark_price", "markPrice", "last_price", "lastPrice", "current_price", "price"),
-    )
+    position_value = _first_present(position, _POSITION_PRICE_KEYS)
     if position_value is not None:
-        return position_value
+        return position_value if _finite_snapshot_decimal(position_value, "current_price") is not None else None
+    if _has_invalid_member_value(position, _POSITION_PRICE_KEYS, "current_price"):
+        return None
     if not isinstance(account_payload, dict):
         return None
     market_snapshot = account_payload.get("market_snapshot")
     if not isinstance(market_snapshot, dict):
         return None
-    return _first_present(market_snapshot, ("current_price", "currentPrice", "markPrice", "lastPrice", "price"))
+    market_price = _first_present(market_snapshot, ("current_price", "currentPrice", "markPrice", "lastPrice", "price"))
+    return market_price if _finite_snapshot_decimal(market_price, "current_price") is not None else None
 
 
 def _account_available_balance(account_payload: dict[str, Any] | None) -> Any:
@@ -1815,6 +2211,8 @@ def _live_not_executed_output(
     }
     if detail:
         result["detail"] = detail
+    if task.get("dispatch_started_at_ms") is not None:
+        result["submission_outcome"] = "unknown"
     return {
         "task_id": task["task_id"],
         "status": status,
@@ -1829,8 +2227,57 @@ def _append_live_event(task_id: str, event_type: str, output: dict[str, Any], cr
 
 
 def _live_client_order_id(task_id: str) -> str:
-    normalized = "".join(ch if ch.isalnum() else "_" for ch in f"monitor_{task_id}")
-    return normalized[:36]
+    if re.fullmatch(r"[A-Za-z0-9_]{1,28}", task_id):
+        return f"monitor_{task_id}"
+    # Keep a separate namespace from existing readable IDs within WEEX's 36-character limit.
+    return "monh_" + hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:31]
+
+
+_CLOSE_RECEIPT_STATUS_FIELDS = ("status", "state", "orderStatus", "order_status")
+_LIVE_ORDER_STATUS_LABELS = {
+    "ACCEPTED": ("已受理", "Accepted"),
+    "NEW": ("已创建", "New"),
+    "FILLED": ("已成交", "Filled"),
+    "PARTIALLY_FILLED": ("部分成交", "Partially filled"),
+    "CANCELED": ("已取消", "Canceled"),
+    "CANCELLED": ("已取消", "Canceled"),
+    "EXPIRED": ("已过期", "Expired"),
+}
+_LIVE_OPERATOR_LABELS = {
+    ">": ("大于", "is greater than"),
+    ">=": ("大于或等于", "is greater than or equal to"),
+    "<": ("小于", "is less than"),
+    "<=": ("小于或等于", "is less than or equal to"),
+}
+_LIVE_CHECK_REASON_LABELS = {
+    "condition_not_matched": ("未达到触发条件", "Trigger condition not met"),
+    "position_not_found": ("未找到目标仓位", "Target position not found"),
+    "pnl_not_found": ("未返回未实现盈亏", "Unrealized PnL was unavailable"),
+    "price_not_found": ("未返回当前价格", "Current price was unavailable"),
+    "insufficient_close_quantity": ("可平数量不足", "Insufficient closable quantity"),
+    "missing_monitor_confirmation": ("未找到有效的监控确认", "A valid monitor confirmation was not found"),
+    "monitor_account_confirmation_required": ("请为该账户重新确认监控", "Confirm a new monitor for this account"),
+    "monitor_account_binding_changed": ("已确认的交易账户发生变化", "The confirmed trading account changed"),
+    "live_data_partial": ("交易账户数据不完整", "Trading account data was incomplete"),
+    "live_data_degraded": ("交易账户数据不可用", "Trading account data was degraded"),
+    "revalidation_live_data_partial": ("复核时交易账户数据不完整", "Trading account data was incomplete during recheck"),
+    "revalidation_live_data_degraded": ("复核时交易账户数据不可用", "Trading account data was degraded during recheck"),
+    "confirmed_position_changed": ("已确认的仓位发生变化", "The confirmed position changed"),
+    "separated_position_confirmation_required": ("请按匹配的分仓 ID 重新确认监控", "Confirm a new monitor for the matching separated position ID"),
+    "confirmed_position_scope_changed": ("仓位模式已变化，请重新确认监控", "The position mode changed; confirm a new monitor"),
+    "separated_position_not_found": ("未找到匹配的分仓", "No matching separated position was found"),
+    "separated_position_ambiguous": ("无法唯一匹配分仓", "The matching separated position was ambiguous"),
+    "separated_position_id_missing": ("未返回分仓 ID", "The separated position ID was unavailable"),
+    SEPARATED_FIXED_QUANTITY_UNSUPPORTED: ("分仓仅支持按仓位 ID 自动全平，请人工核对固定平仓数量", SEPARATED_FIXED_QUANTITY_DETAIL),
+    "monitor_no_longer_active": ("监控已停止", "The monitor is no longer active"),
+    "monitor_duration_expired": ("监控时限已到", "The monitor duration expired"),
+    "monitor_iteration_budget_exhausted": ("已用完本次监控的检查次数", "The monitor reached its check limit"),
+    "monitor_cancelled_by_user": ("用户已取消监控", "The user cancelled the monitor"),
+    "execution_already_claimed": ("已有检查接手本次执行", "Another check already claimed execution"),
+    "position_execution_already_claimed": ("已有其他监控接手此仓位的平仓", "Another monitor already claimed this position"),
+    _TRADER_INTENT_CONFLICT: ("Trader 正在处理另一项订单预览", "Trader is holding another order preview"),
+    "live_order_preview_failed": ("Trader 未能预览订单，请人工核对", "Trader could not preview the order; review required"),
+}
 
 
 def render_live_thread_report(
@@ -1838,23 +2285,44 @@ def render_live_thread_report(
     result: dict[str, Any],
     exchange_response: dict[str, Any] | None,
 ) -> str:
-    mode_label = "Demo" if task.get("trading_mode") == "demo" else "Live"
-    check_label = "demo" if task.get("trading_mode") == "demo" else "live"
-    prefix = _environment_prefix_for_trading_mode(task.get("trading_mode") or DEFAULT_TRADING_MODE)
+    language = _normalize_language(task.get("reporting_language"))
+    english = language == "en"
+    locale = 1 if english else 0
+    trading_mode = task.get("trading_mode") or DEFAULT_TRADING_MODE
+    prefix = _environment_prefix_for_trading_mode(trading_mode, language=language)
+    title = f"WEEX monitor {task['task_id']}" if english else f"WEEX 监控 {task['task_id']}"
     if result.get("triggered") and exchange_response is not None:
-        snapshot = result.get("trigger_snapshot", {})
-        return (
-            f"{prefix}\n"
-            f"WEEX monitor {task['task_id']} {mode_label} close order submitted: "
-            f"{snapshot.get('symbol')} {snapshot.get('position_side')} "
-            f"{_trigger_snapshot_value(snapshot)} {snapshot.get('operator')} {snapshot.get('threshold')}. "
-            f"Exchange summary: {exchange_response}."
+        snapshot = result["trigger_snapshot"]
+        side = _position_side_label(snapshot["position_side"], language=language)
+        label = "Demo" if trading_mode == "demo" else "Live"
+        target = f"{snapshot['symbol']} {side}"
+        submitted = f"{label} close order submitted for {target}." if english else f"已提交平仓订单：{target}。"
+        operator = _LIVE_OPERATOR_LABELS[snapshot["operator"]][locale]
+        comparison = f"{_trigger_snapshot_value(snapshot)} {operator} {snapshot['threshold']}"
+        lines = [prefix, f"{title}: {submitted}", f"Trigger: {comparison}" if english else f"触发条件：{comparison}"]
+        if order_id := exchange_response.get("order_id"):
+            lines.append(f"Order ID: {order_id}" if english else f"订单号：{order_id}")
+        if client_order_id := exchange_response.get("client_order_id"):
+            lines.append(f"Client order ID: {client_order_id}" if english else f"客户订单号：{client_order_id}")
+        if status := exchange_response.get("status"):
+            if labels := _LIVE_ORDER_STATUS_LABELS.get(status.upper()):
+                lines.append(f"Status: {labels[locale]}" if english else f"订单状态：{labels[locale]}")
+        return "\n".join(lines)
+    submission_outcome = result.get("submission_outcome")
+    if submission_outcome == "not_sent":
+        detail = (
+            "Trader confirmed that no close order was submitted. Review required; no automatic retry."
+            if english else "Trader 已确认未提交平仓订单。请人工核对；系统不会自动重试。"
         )
-    return (
-        f"{prefix}\n"
-        f"WEEX monitor {task['task_id']} {check_label} check did not submit a close order: "
-        f"{result.get('reason', 'unknown_reason')}."
-    )
+    elif submission_outcome == "unknown" or task.get("dispatch_started_at_ms") is not None:
+        detail = (
+            "Could not confirm whether the close order was submitted. Check Trader records and exchange orders; no automatic retry."
+            if english else "无法确认平仓订单是否已提交。请核对 Trader 记录和交易所订单；系统不会自动重试。"
+        )
+    else:
+        reason = _LIVE_CHECK_REASON_LABELS.get(result.get("reason"), ("检查未执行平仓", "The check did not execute a close"))[locale]
+        detail = f"{reason.rstrip('.')}. No close order was submitted." if english else f"{reason}，未提交平仓订单。"
+    return f"{prefix}\n{title}: {detail}"
 
 
 def render_thread_report(output: dict[str, Any]) -> str:
@@ -2102,10 +2570,22 @@ def _consume_confirmation_token(
           AND task_id = ?
           AND task_hash = ?
           AND used_at_ms IS NULL
+          AND EXISTS (SELECT 1 FROM monitor_tasks WHERE task_id = monitor_confirmations.task_id AND status = 'draft')
         """,
         (used_at_ms, confirmation_token, task["task_id"], task_hash),
     )
     if cursor.rowcount == 1:
+        row = conn.execute(
+            "SELECT task_json FROM monitor_confirmations WHERE confirmation_token = ?",
+            (confirmation_token,),
+        ).fetchone()
+        rendered_task = json.loads(row["task_json"])
+        _require_confirmed_position_binding(task, rendered_task)
+        task["reporting_language"] = _normalize_language(rendered_task.get("reporting_language"))
+        conn.execute(
+            "DELETE FROM monitor_confirmations WHERE task_id = ? AND used_at_ms IS NULL",
+            (task["task_id"],),
+        )
         return
 
     row = conn.execute(
@@ -2124,7 +2604,7 @@ def _consume_confirmation_token(
         raise MonitorInputError("confirmation-token does not match task_id; reuse the confirm-text returned task")
     if row["task_hash"] != task_hash:
         raise MonitorInputError("confirmation-token does not match monitor task details; reuse the confirm-text returned task")
-    raise MonitorInputError("confirmation-token has already been used")
+    raise MonitorInputError("only a draft monitor task can be confirmed")
 
 
 def _validate_live_confirmation_token(
@@ -2205,8 +2685,10 @@ def _new_confirmation_token() -> str:
 
 def _position_execution_key(raw_task: dict[str, Any]) -> tuple[str, str, str, str, str]:
     task = normalize_task(raw_task)
+    binding = _confirmed_live_account_binding(raw_task)
+    account_key = f"account:{binding[1]}" if binding is not None else f"profile:{task['profile']}"
     return (
-        task["profile"],
+        account_key,
         task["trading_mode"],
         task["market"],
         task["symbol"],
@@ -2214,7 +2696,75 @@ def _position_execution_key(raw_task: dict[str, Any]) -> tuple[str, str, str, st
     )
 
 
-def _exchange_response_summary(response: Any) -> dict[str, Any]:
+def _confirmed_close_receipt(
+    response: Any, *, position_id: str | None, client_order_id: str | None,
+) -> dict[str, Any] | None:
+    if not isinstance(response, dict) or response.get("ok") is not True or response.get("review_required") is True:
+        return None
+    if "status" in response:
+        status = response["status"]
+        if not isinstance(status, str) or status.upper() not in _LIVE_ORDER_STATUS_LABELS:
+            return None
+    summary = _exchange_response_summary(response, position_id=position_id, client_order_id=client_order_id)
+    if "outcome" in response:
+        outcome = response["outcome"]
+        if not (
+            isinstance(outcome, dict)
+            and outcome.get("class") == "accepted"
+            and outcome.get("write_attempted") is True
+            and outcome.get("grant_disposition") == "accepted"
+        ):
+            return None
+        summary.setdefault("status", "accepted")
+        return summary
+    for candidate in _exchange_response_summary_candidates(response):
+        for field in _CLOSE_RECEIPT_STATUS_FIELDS:
+            if field in candidate:
+                status = candidate[field]
+                if not isinstance(status, str) or status.upper() not in _LIVE_ORDER_STATUS_LABELS:
+                    return None
+    return summary if "order_id" in summary else None
+
+
+def _close_submission_failure(response: Any) -> tuple[str, dict[str, Any]]:
+    if not isinstance(response, dict) or response.get("ok") is not False:
+        return "unknown", {}
+    evidence: dict[str, Any] = {}
+    status = response.get("status")
+    if status in ("NOT_SENT", "REJECTED", "REVIEW_REQUIRED"):
+        evidence["status"] = status
+    review_required = response.get("review_required")
+    if isinstance(review_required, bool):
+        evidence["review_required"] = review_required
+    outcome = response.get("outcome")
+    if not isinstance(outcome, dict):
+        return "unknown", evidence
+
+    outcome_class = outcome.get("class")
+    disposition = outcome.get("grant_disposition")
+    attempted = outcome.get("write_attempted")
+    outcome_evidence: dict[str, Any] = {}
+    if outcome_class in ("invocation_rejected", "not_sent", "unknown", "partial", "definitive_rejection"):
+        outcome_evidence["class"] = outcome_class
+    if disposition in ("unchanged", "not_sent_terminal", "review_required", "definitive_rejection"):
+        outcome_evidence["grant_disposition"] = disposition
+    if isinstance(attempted, bool):
+        outcome_evidence["write_attempted"] = attempted
+    if outcome_evidence:
+        evidence["outcome"] = outcome_evidence
+    if (
+        status == "NOT_SENT"
+        and attempted is False
+        and review_required is False
+        and (outcome_class, disposition) in (("not_sent", "not_sent_terminal"), ("invocation_rejected", "unchanged"))
+    ):
+        return "not_sent", evidence
+    return "unknown", evidence
+
+
+def _exchange_response_summary(
+    response: Any, *, position_id: str | None = None, client_order_id: str | None = None
+) -> dict[str, Any]:
     if not isinstance(response, dict):
         return {
             "status": "response_returned",
@@ -2229,24 +2779,74 @@ def _exchange_response_summary(response: Any) -> dict[str, Any]:
             "client_order_id",
             ("client_order_id", "clientOrderId", "clientOid", "newClientOrderId"),
         ),
-        ("status", ("status", "state", "orderStatus", "order_status")),
-        ("code", ("code", "errorCode", "errCode")),
-        ("message", ("message", "msg", "errorMsg", "error_message")),
-        ("reason", ("reason", "errorReason")),
+        ("status", _CLOSE_RECEIPT_STATUS_FIELDS),
     )
     candidates = _exchange_response_summary_candidates(response)
     for output_key, aliases in field_aliases:
         value = _first_summary_value(candidates, aliases)
         if value is not None:
             summary[output_key] = value
+    if position_id is not None:
+        summary.pop("order_id", None)
+        order_id = _exact_close_receipt_order_id(response, position_id)
+        if order_id is not None:
+            summary["order_id"] = order_id
+    elif client_order_id is not None and ("request_identity" in response or "upstream_order_id" in response):
+        summary.pop("order_id", None)
+        upstream_order_id = response.get("upstream_order_id")
+        if (
+            response.get("ok") is True
+            and response.get("status") == "accepted"
+            and response.get("request_identity") == {"client_order_id": client_order_id}
+            and isinstance(upstream_order_id, str)
+            and re.fullmatch(r"[1-9][0-9]*", upstream_order_id)
+        ):
+            summary["order_id"] = upstream_order_id
+    for key in ("order_id", "client_order_id"):
+        value = summary.get(key)
+        if (
+            not isinstance(value, (str, int))
+            or isinstance(value, bool)
+            or value in (0, "0")
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}", str(value))
+        ):
+            summary.pop(key, None)
+    status = summary.get("status")
+    if not isinstance(status, str) or status.upper() not in _LIVE_ORDER_STATUS_LABELS:
+        summary.pop("status", None)
     if not summary:
         summary["status"] = "response_returned"
     return summary
 
 
+def _exact_close_receipt_order_id(response: dict[str, Any], position_id: str) -> str | None:
+    identity = {"scope": "position", "position_id": position_id}
+    outer = response.get("request_identity")
+    items = response.get("items")
+    count = response.get("affected_count")
+    if (
+        response.get("ok") is not True
+        or response.get("status") != "accepted"
+        or response.get("scope") != "position"
+        or type(count) is not int
+        or count != 1
+        or not isinstance(outer, dict)
+        or any(outer.get(key) != value for key, value in identity.items())
+        or not isinstance(items, list) or len(items) != 1
+        or not isinstance(items[0], dict)
+        or items[0].get("status") != "accepted"
+        or items[0].get("request_identity") != identity
+    ):
+        return None
+    order_id = items[0].get("upstream_order_id")
+    if isinstance(order_id, str) and re.fullmatch(r"[1-9][0-9]*", order_id):
+        return order_id
+    return None
+
+
 def _exchange_response_summary_candidates(response: dict[str, Any]) -> list[dict[str, Any]]:
     candidates = [response]
-    for key in ("data", "result", "order", "error"):
+    for key in ("data", "result", "order"):
         value = response.get(key)
         if isinstance(value, dict):
             candidates.append(value)
@@ -2415,10 +3015,6 @@ def _normalize_reporting_interval_seconds(value: Any) -> int:
     return interval
 
 
-def _normalize_codex_reporting_interval_seconds(value: Any) -> int:
-    return _normalize_reporting_interval_seconds(value)
-
-
 def _minute_interval_token(interval_seconds: int) -> str:
     interval = _normalize_reporting_interval_seconds(interval_seconds)
     return f"{interval // 60}m"
@@ -2563,6 +3159,11 @@ def _pnl_scope_line(
     position_size = str(position_snapshot.get("quantity") or "unknown")
     action_quantity = action.get("quantity")
 
+    if _is_separated_position(position_snapshot) and not action_quantity:
+        return (
+            "PnL scope: unrealized PnL of the matched separated position."
+            if language == "en" else "盈亏口径: 匹配分仓的未实现盈亏。"
+        )
     if task["task_type"] == ORDER_BASELINE_PNL_MONITOR:
         baseline = task["baseline"]
         baseline_quantity = baseline["quantity"]
@@ -2695,21 +3296,18 @@ def _baseline_pnl_snapshot_value(
     *,
     language: str = "zh",
 ) -> str:
-    current_price = position_snapshot.get("current_price")
-    if current_price in (None, "", "未返回", "not returned"):
+    current_price = _finite_snapshot_decimal(position_snapshot.get("current_price"), "current_price")
+    if current_price is None:
         return _missing_value_label(language)
-    try:
-        baseline = task["baseline"]
-        return str(
-            _baseline_unrealized_pnl(
-                position_side=task["position_side"],
-                entry_price=Decimal(baseline["entry_price"]),
-                current_price=_decimal_from_any(current_price, "current_price"),
-                quantity=Decimal(baseline["quantity"]),
-            )
+    baseline = task["baseline"]
+    return str(
+        _baseline_unrealized_pnl(
+            position_side=task["position_side"],
+            entry_price=Decimal(baseline["entry_price"]),
+            current_price=current_price,
+            quantity=Decimal(baseline["quantity"]),
         )
-    except MonitorInputError:
-        return _missing_value_label(language)
+    )
 
 
 def _prorated_pnl_value(
@@ -2798,6 +3396,14 @@ def _decimal_from_any(value: Any, field_name: str) -> Decimal:
         raise MonitorInputError(f"{field_name} must be numeric") from exc
 
 
+def _finite_snapshot_decimal(value: Any, field_name: str) -> Decimal | None:
+    try:
+        number = _decimal_from_any(value, field_name)
+    except MonitorInputError:
+        return None
+    return number if number.is_finite() else None
+
+
 def _new_task_id() -> str:
     return f"mon_{uuid.uuid4().hex[:24]}"
 
@@ -2847,11 +3453,13 @@ def _matching_positions(task: dict[str, Any], positions: list[dict[str, Any]]) -
         if symbol != task["symbol"] or side != task["position_side"]:
             continue
         try:
-            if _decimal_from_any(_position_size(position), "position.size") <= 0:
-                continue
+            size = Decimal(_position_size(position))
         except MonitorInputError:
             continue
-        matches.append(position)
+        if not size.is_finite():
+            return []
+        if size > 0:
+            matches.append(position)
     return matches
 
 
@@ -2861,7 +3469,8 @@ def _position_identity(position: dict[str, Any], *keys: str) -> str | None:
         raw = position.get("raw")
         if isinstance(raw, dict):
             value = _first_present(raw, keys)
-    return None if value in (None, "") else str(value).strip()
+    identity = str(value).strip() if value is not None else ""
+    return None if identity in ("", "0") else identity
 
 
 def _is_separated_position(position: dict[str, Any]) -> bool:
@@ -2884,14 +3493,14 @@ def _resolve_order_baseline_position(
         return None, "position_not_found"
     order_id = str(task.get("baseline", {}).get("order_id") or "").strip()
     separated = [position for position in matches if _is_separated_position(position)]
-    if not order_id:
-        if separated:
-            return None, "separated_position_order_id_required"
+    if not separated:
         return (matches[0] if len(matches) == 1 else _aggregate_position_bucket(matches)), None
+    if not order_id:
+        return None, SEPARATED_FIXED_QUANTITY_UNSUPPORTED
 
     bound = [
         position
-        for position in matches
+        for position in separated
         if _position_identity(
             position,
             "separated_open_order_id",
@@ -2908,7 +3517,8 @@ def _resolve_order_baseline_position(
 
 def _exact_close_position_id(
     position: dict[str, Any],
-    quantity: Any,
+    *,
+    fixed_quantity: bool,
 ) -> tuple[str | None, str | None]:
     members = position.get("members")
     member_rows = (
@@ -2919,17 +3529,14 @@ def _exact_close_position_id(
     separated = [item for item in member_rows if _is_separated_position(item)]
     if not separated:
         return None, None
+    if fixed_quantity:
+        return None, SEPARATED_FIXED_QUANTITY_UNSUPPORTED
     if len(member_rows) != 1 or len(separated) != 1:
         return None, "separated_position_ambiguous"
     target = separated[0]
     position_id = _position_identity(target, "position_id", "positionId", "id")
     if position_id is None:
         return None, "separated_position_id_missing"
-    if _decimal_from_any(_position_size(target), "position.size") != _decimal_from_any(
-        quantity,
-        "close.quantity",
-    ):
-        return None, "separated_position_quantity_mismatch"
     return position_id, None
 
 
@@ -2961,7 +3568,7 @@ def _aggregate_position_bucket(positions: list[dict[str, Any]]) -> dict[str, Any
         aggregate,
         "available_quantity",
         positions,
-        ("available_quantity", "availableQuantity", "availableQty", "availQty", "available"),
+        _AVAILABLE_QUANTITY_KEYS,
     )
     _set_aggregate_sum(aggregate, "open_value", positions, ("open_value", "openValue"))
     _set_aggregate_sum(aggregate, "notional", positions, ("notional", "positionValue"))
@@ -2978,7 +3585,7 @@ def _aggregate_position_bucket(positions: list[dict[str, Any]]) -> dict[str, Any
         aggregate["entry_price"] = str(weighted_total / total_quantity)
 
     for output_key, aliases in (
-        ("mark_price", ("mark_price", "markPrice", "last_price", "lastPrice", "current_price", "price")),
+        ("mark_price", _POSITION_PRICE_KEYS),
         ("leverage", ("leverage",)),
         ("margin_type", ("margin_type", "marginType")),
         ("position_mode", ("position_mode", "positionMode", "separatedMode")),
@@ -3003,12 +3610,25 @@ def _set_aggregate_sum(
     positions: list[dict[str, Any]],
     aliases: tuple[str, ...],
 ) -> None:
-    values = [_first_present(position, aliases) for position in positions]
-    if not all(value is not None and str(value).strip() != "" for value in values):
-        return
-    aggregate[output_key] = str(
-        sum((_decimal_from_any(value, output_key) for value in values), Decimal("0"))
-    )
+    values = []
+    for position in positions:
+        number = _finite_snapshot_decimal(_first_present(position, aliases), output_key)
+        if number is None:
+            return
+        values.append(number)
+    aggregate[output_key] = str(sum(values, Decimal("0")))
+
+
+def _has_invalid_member_value(position: dict[str, Any], aliases: tuple[str, ...], field_name: str) -> bool:
+    members = position.get("members")
+    if not isinstance(members, list):
+        return False
+    for member in members:
+        if isinstance(member, dict):
+            value = _first_present(member, aliases)
+            if value is not None and _finite_snapshot_decimal(value, field_name) is None:
+                return True
+    return False
 
 
 def _common_position_value(positions: list[dict[str, Any]], aliases: tuple[str, ...]) -> Any:
@@ -3033,6 +3653,16 @@ def _position_size(position: dict[str, Any]) -> str:
     value = _first_present(position, ("size", "positionAmt", "quantity", "qty", "available"))
     _decimal_from_any(value, "position.size")
     return str(value)
+
+
+def _has_sufficient_close_quantity(position: dict[str, Any], quantity: str | None) -> bool:
+    if quantity is not None and Decimal(quantity) > Decimal(_position_size(position)):
+        return False
+    available = _first_present(position, _AVAILABLE_QUANTITY_KEYS)
+    if available is None:
+        return not _has_invalid_member_value(position, _AVAILABLE_QUANTITY_KEYS, "available_quantity")
+    available_quantity = _finite_snapshot_decimal(available, "available_quantity")
+    return available_quantity is not None and (quantity is None or Decimal(quantity) <= available_quantity)
 
 
 def _close_order_side(position_side: str) -> str:

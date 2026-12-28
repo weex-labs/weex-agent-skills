@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
-"""WEEX Spot REST API helper.
+"""MCP-backed WEEX Spot compatibility CLI.
 
 - Endpoint definitions loaded from references/spot-api-definitions.json
-- Private auth from a secure saved profile
+- Private operations delegated through the verified Local MCP gateway
 - Supports generic endpoint calls and deterministic order placement
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
-import hmac
 import json
 import os
 import secrets
@@ -19,14 +16,23 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib import error, parse, request
 
 from weex_agent_state import RuntimePreflightError, ensure_private_runtime_ready, refresh_agent_records
+from weex_mcp_read_compat import (
+    McpReadCompatibilityError,
+    McpReadFacade,
+    resolve_local_mcp_read_settings,
+)
+from weex_mcp_trade_compat import (
+    McpTradeCompatibilityError,
+    McpTradeFacade,
+    dynamic_scope_notice,
+    resolve_local_mcp_trade_settings,
+)
 from weex_profile_language import resolve_language
-from weex_url_policy import BaseUrlPolicyError, open_weex_request, validate_weex_base_url
+from weex_url_policy import BaseUrlPolicyError, validate_weex_base_url
 
 ProfileError = RuntimeError
-load_profile_credentials = None
 resolve_profile = None
 
 DEFAULT_BASE_URL = "https://api-spot.weex.com"
@@ -40,12 +46,12 @@ PRIVATE_PROFILE_REQUIRED_MESSAGE = (
     "scripts/weex_profile_manager.py or scripts/weex_profiles.py, or pass --profile <name>."
 )
 PROFILE_RUNTIME_DEPENDENCY_MISSING = (
-    "Unable to enable saved-profile support for the WEEX Spot REST API helper "
+    "Unable to enable saved-profile support for the MCP-backed WEEX Spot CLI "
     "because Python dependency '{module_name}' is missing. Run scripts/weex_runtime_setup.py --pretty "
     "or install requirements.lock with --require-hashes using this interpreter and retry."
 )
 PROFILE_RUNTIME_UNAVAILABLE = (
-    "Unable to enable saved-profile support for the WEEX Spot REST API helper "
+    "Unable to enable saved-profile support for the MCP-backed WEEX Spot CLI "
     "because its runtime dependencies are unavailable."
 )
 
@@ -93,15 +99,14 @@ ENDPOINTS = load_endpoint_map()
 
 
 def _load_profile_runtime_dependencies() -> None:
-    global ProfileError, load_profile_credentials, resolve_profile
+    global ProfileError, resolve_profile
 
-    if load_profile_credentials is not None and resolve_profile is not None:
+    if resolve_profile is not None:
         return
 
     try:
         from weex_profile_store import (
             ProfileError as profile_error_type,
-            load_profile_credentials as load_profile_credentials_fn,
             resolve_profile as resolve_profile_fn,
         )
     except ModuleNotFoundError as exc:
@@ -111,7 +116,6 @@ def _load_profile_runtime_dependencies() -> None:
         raise SystemExit(PROFILE_RUNTIME_UNAVAILABLE) from exc
 
     ProfileError = profile_error_type
-    load_profile_credentials = load_profile_credentials_fn
     resolve_profile = resolve_profile_fn
 
 
@@ -143,12 +147,6 @@ def parse_json_arg(raw: str, arg_name: str) -> Dict[str, Any]:
     return parsed
 
 
-def compact_json(value: Optional[Dict[str, Any]]) -> str:
-    if not value:
-        return ""
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
-
-
 class WeexSpotClient:
     def __init__(
         self,
@@ -160,6 +158,11 @@ class WeexSpotClient:
         api_passphrase: Optional[str],
         profile_name: Optional[str] = None,
         user_agent: str = "weex-trader-skill-spot/1.0",
+        mcp_read_settings: Any | None = None,
+        mcp_read_settings_factory: Any | None = None,
+        mcp_read_facade: Any | None = None,
+        mcp_trade_settings_factory: Any | None = None,
+        mcp_trade_facade: Any | None = None,
     ) -> None:
         try:
             self.base_url = validate_weex_base_url(base_url, label="spot base URL")
@@ -167,141 +170,246 @@ class WeexSpotClient:
             raise SystemExit(str(exc)) from exc
         self.timeout = timeout
         self.locale = locale
-        self.api_key = api_key
-        self.api_secret = api_secret
-        self.api_passphrase = api_passphrase
         self.profile_name = profile_name
         self.user_agent = user_agent
+        self.mcp_read_settings = mcp_read_settings
+        self.mcp_read_settings_factory = mcp_read_settings_factory
+        self.mcp_read_facade = mcp_read_facade
+        self.mcp_trade_settings_factory = mcp_trade_settings_factory
+        self.mcp_trade_facade = mcp_trade_facade
 
-    def _require_auth(self) -> None:
-        _load_profile_runtime_dependencies()
-        if self.profile_name and (not self.api_key or not self.api_secret or not self.api_passphrase):
-            try:
-                creds = load_profile_credentials(self.profile_name)
-            except ProfileError as exc:
-                raise SystemExit(str(exc)) from exc
-            self.api_key = creds.api_key
-            self.api_secret = creds.api_secret
-            self.api_passphrase = creds.api_passphrase
-        missing = []
-        if not self.api_key:
-            missing.append("API Key")
-        if not self.api_secret:
-            missing.append("Secret Key")
-        if not self.api_passphrase:
-            missing.append("Passphrase")
-        if missing:
-            if self.profile_name:
-                raise SystemExit(
-                    f"Missing private API credentials in profile '{self.profile_name}'. "
-                    "Update the saved profile with scripts/weex_profile_manager.py "
-                    "or scripts/weex_profiles.py and retry: "
-                    + ", ".join(missing)
+    def _read_facade(self) -> McpReadFacade:
+        if self.mcp_read_settings is None and self.mcp_read_settings_factory is not None:
+            self.mcp_read_settings = self.mcp_read_settings_factory()
+        if self.mcp_read_facade is None and self.mcp_read_settings is not None:
+            self.mcp_read_facade = McpReadFacade(settings=self.mcp_read_settings)
+        if self.mcp_read_facade is None:
+            raise McpReadCompatibilityError("mcp_read_unavailable", "The verified MCP read facade is not configured.")
+        return self.mcp_read_facade
+
+    def funding_balances(self, *, coin: str | None = None) -> Dict[str, Any]:
+        try:
+            return self._read_facade().funding_balances(coin=coin)
+        except McpReadCompatibilityError as exc:
+            return {"ok": False, "status": None, "error": {"code": exc.code, "message": exc.message}}
+
+    def read_endpoint(
+        self,
+        *,
+        endpoint: Endpoint,
+        query: Dict[str, Any],
+        body: Dict[str, Any],
+        reconciliation_binding: dict[str, str] | None = None,
+    ) -> Dict[str, Any]:
+        if is_mutating(endpoint):
+            raise SystemExit("Trade endpoints are not available through the read-only MCP facade.")
+        try:
+            return self._read_facade().execute(
+                product="spot",
+                endpoint=endpoint,
+                query=query,
+                body=body,
+                **({"reconciliation_binding": reconciliation_binding} if reconciliation_binding is not None else {}),
+            )
+        except McpReadCompatibilityError as exc:
+            return {
+                "ok": False,
+                "status": None,
+                "error": {"code": exc.code, "message": exc.message},
+            }
+
+    def trade_endpoint(
+        self,
+        *,
+        endpoint: Endpoint,
+        query: Dict[str, Any],
+        body: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        if not is_mutating(endpoint):
+            raise SystemExit("Read endpoints are not available through the MCP Trade facade.")
+        preview = self.preview_trade_endpoint(endpoint=endpoint, query=query, body=body)
+        if preview.get("ok") is not True:
+            return preview
+        return self.confirm_trade_preview(preview["preview"])
+
+    def preview_wallet_transfer(self, arguments: Dict[str, str]) -> Dict[str, Any]:
+        try:
+            if self.mcp_trade_facade is None and self.mcp_trade_settings_factory is not None:
+                self.mcp_trade_facade = McpTradeFacade(settings=self.mcp_trade_settings_factory())
+            if self.mcp_trade_facade is None:
+                raise McpTradeCompatibilityError(
+                    "mcp_trade_unavailable", "The verified MCP mutation facade is not configured.",
                 )
-            raise SystemExit(PRIVATE_PROFILE_REQUIRED_MESSAGE)
+            return self.mcp_trade_facade.preview_wallet_transfer(arguments)
+        except McpTradeCompatibilityError as exc:
+            return {"ok": False, "status": None, "error": {"code": exc.code, "message": exc.message}}
 
-    def _sign(self, timestamp_ms: str, method: str, path: str, query_string: str, body_str: str) -> str:
-        message = f"{timestamp_ms}{method}{path}"
-        if query_string:
-            message += f"?{query_string}"
-        message += body_str
-        digest = hmac.new(
-            self.api_secret.encode("utf-8"),
-            message.encode("utf-8"),
-            hashlib.sha256,
-        ).digest()
-        return base64.b64encode(digest).decode("utf-8")
+    def preview_trade_endpoint(
+        self,
+        *,
+        endpoint: Endpoint,
+        query: Dict[str, Any],
+        body: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        if not is_mutating(endpoint):
+            raise SystemExit("Read endpoints are not available through the MCP Trade facade.")
+        try:
+            if self.mcp_trade_facade is None and self.mcp_trade_settings_factory is not None:
+                self.mcp_trade_facade = McpTradeFacade(
+                    settings=self.mcp_trade_settings_factory()
+                )
+            if self.mcp_trade_facade is None:
+                return {
+                    "ok": False,
+                    "status": None,
+                    "error": {
+                        "code": "mcp_trade_unavailable",
+                        "message": "The verified MCP Trade facade is not configured.",
+                    },
+                    "trade_status": "NOT_SENT",
+                    "review_required": False,
+                }
+            return self.mcp_trade_facade.preview(
+                product="spot",
+                endpoint=endpoint,
+                query=query,
+                body=body,
+            )
+        except McpTradeCompatibilityError as exc:
+            return {
+                "ok": False,
+                "status": None,
+                "error": {"code": exc.code, "message": exc.message},
+                "trade_status": "NOT_SENT",
+                "review_required": False,
+            }
 
-    def prepare_request(
+    def confirm_trade_preview(self, preview: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            if self.mcp_trade_facade is None and self.mcp_trade_settings_factory is not None:
+                self.mcp_trade_facade = McpTradeFacade(
+                    settings=self.mcp_trade_settings_factory()
+                )
+            if self.mcp_trade_facade is None:
+                return {
+                    "ok": False,
+                    "status": None,
+                    "error": {
+                        "code": "mcp_trade_unavailable",
+                        "message": "The verified MCP Trade facade is not configured.",
+                    },
+                    "trade_status": "NOT_SENT",
+                    "review_required": False,
+                }
+            if preview.get("product") != "spot":
+                raise McpTradeCompatibilityError(
+                    "preview_binding_mismatch",
+                    "The saved MCP Trade preview product does not match Spot.",
+                )
+            return self.mcp_trade_facade.confirm(preview)
+        except McpTradeCompatibilityError as exc:
+            return {
+                "ok": False,
+                "status": None,
+                "error": {"code": exc.code, "message": exc.message},
+                "trade_status": "NOT_SENT",
+                "review_required": False,
+            }
+
+    def confirm_trade_intent(
+        self,
+        *,
+        intent_id: str,
+        prepared_artifact_digest: str,
+    ) -> Dict[str, Any]:
+        try:
+            if self.mcp_trade_facade is None and self.mcp_trade_settings_factory is not None:
+                self.mcp_trade_facade = McpTradeFacade(
+                    settings=self.mcp_trade_settings_factory()
+                )
+            if self.mcp_trade_facade is None:
+                raise McpTradeCompatibilityError(
+                    "mcp_trade_unavailable",
+                    "The verified MCP Trade facade is not configured.",
+                )
+            return self.mcp_trade_facade.confirm_intent(
+                intent_id=intent_id,
+                prepared_artifact_digest=prepared_artifact_digest,
+            )
+        except McpTradeCompatibilityError as exc:
+            return {
+                "ok": False,
+                "status": None,
+                "error": {"code": exc.code, "message": exc.message},
+                "trade_status": "NOT_SENT",
+                "review_required": False,
+            }
+
+    def reconcile_trade_intent(self, *, intent_id: str) -> Dict[str, Any]:
+        try:
+            if self.mcp_trade_facade is None and self.mcp_trade_settings_factory is not None:
+                self.mcp_trade_facade = McpTradeFacade(
+                    settings=self.mcp_trade_settings_factory()
+                )
+            if self.mcp_trade_facade is None:
+                raise McpTradeCompatibilityError(
+                    "mcp_trade_unavailable",
+                    "The verified MCP Trade facade is not configured.",
+                )
+            return self.mcp_trade_facade.reconcile_intent(intent_id)
+        except McpTradeCompatibilityError as exc:
+            return {
+                "ok": False,
+                "status": None,
+                "error": {"code": exc.code, "message": exc.message},
+                "trade_status": "NOT_SENT",
+                "review_required": False,
+            }
+
+    def describe_request(
         self,
         endpoint: Endpoint,
         query: Optional[Dict[str, Any]] = None,
         body: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        method = endpoint.method.upper()
         q = query or {}
         b = body or {}
-        if method == "GET" and b:
+        if endpoint.method.upper() == "GET" and b:
             raise SystemExit(GET_BODY_UNSUPPORTED_MESSAGE)
-        if endpoint.request_transport == "query" and b:
-            raise SystemExit(
-                f"request_transport_mismatch: {endpoint.key} requires query fields; "
-                "pass them with --query and leave --body empty"
-            )
-        if endpoint.request_transport == "body" and q:
-            raise SystemExit(
-                f"request_transport_mismatch: {endpoint.key} requires a JSON body; "
-                "pass fields with --body and leave --query empty"
-            )
-        query_string = parse.urlencode(q, doseq=True)
-        body_str = compact_json(b)
-
-        headers = {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "locale": self.locale,
-            "User-Agent": self.user_agent,
-        }
-
-        if endpoint.requires_auth:
-            self._require_auth()
-            ts = str(int(time.time() * 1000))
-            sign = self._sign(ts, method, endpoint.path, query_string, body_str)
-            headers.update(
-                {
-                    "ACCESS-KEY": self.api_key,
-                    "ACCESS-PASSPHRASE": self.api_passphrase,
-                    "ACCESS-TIMESTAMP": ts,
-                    "ACCESS-SIGN": sign,
-                }
-            )
-
-        url = f"{self.base_url}{endpoint.path}"
-        if query_string:
-            url = f"{url}?{query_string}"
-
-        data = body_str.encode("utf-8") if body_str and method != "GET" else None
-        return {
-            "method": method,
-            "url": url,
-            "headers": headers,
-            "data": data,
-            "query": q,
-            "body": b,
-        }
-
-    def send(self, prepared: Dict[str, Any]) -> Dict[str, Any]:
-        req = request.Request(
-            url=prepared["url"],
-            method=prepared["method"],
-            data=prepared["data"],
-            headers=prepared["headers"],
-        )
         try:
-            with open_weex_request(req, timeout=self.timeout, headers=prepared["headers"]) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                try:
-                    payload = json.loads(raw)
-                except json.JSONDecodeError:
-                    payload = {"raw": raw}
-                return {"ok": True, "status": resp.status, "data": payload}
-        except error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace")
-            try:
-                payload = json.loads(raw)
-            except json.JSONDecodeError:
-                payload = {"raw": raw}
-            return {"ok": False, "status": exc.code, "error": payload}
-        except error.URLError as exc:
-            return {"ok": False, "status": None, "error": {"message": str(exc)}}
-
-
-def sanitize_headers(headers: Dict[str, str]) -> Dict[str, str]:
-    result = dict(headers)
-    for k in ["ACCESS-KEY", "ACCESS-PASSPHRASE", "ACCESS-SIGN"]:
-        if k in result:
-            result[k] = "***"
-    return result
+            if is_mutating(endpoint):
+                if self.mcp_trade_facade is None and self.mcp_trade_settings_factory is not None:
+                    self.mcp_trade_facade = McpTradeFacade(
+                        settings=self.mcp_trade_settings_factory()
+                    )
+                if self.mcp_trade_facade is None:
+                    raise McpTradeCompatibilityError(
+                        "mcp_trade_unavailable",
+                        "The verified MCP Trade facade is not configured.",
+                    )
+                return self.mcp_trade_facade.describe(
+                    product="spot",
+                    endpoint=endpoint,
+                    query=q,
+                    body=b,
+                )
+            if self.mcp_read_settings is None and self.mcp_read_settings_factory is not None:
+                self.mcp_read_settings = self.mcp_read_settings_factory()
+            if self.mcp_read_facade is None and self.mcp_read_settings is not None:
+                self.mcp_read_facade = McpReadFacade(settings=self.mcp_read_settings)
+            if self.mcp_read_facade is None:
+                raise McpReadCompatibilityError(
+                    "mcp_read_unavailable",
+                    "The verified MCP read facade is not configured.",
+                )
+            return self.mcp_read_facade.describe(
+                product="spot",
+                endpoint=endpoint,
+                query=q,
+                body=b,
+            )
+        except (McpReadCompatibilityError, McpTradeCompatibilityError) as exc:
+            raise SystemExit(f"{exc.code}: {exc.message}") from exc
 
 
 def output_json(payload: Dict[str, Any], pretty: bool) -> None:
@@ -349,30 +457,32 @@ def execute_endpoint(
     endpoint = ENDPOINTS[endpoint_key]
     environment = private_environment() if endpoint.requires_auth else None
 
-    if is_mutating(endpoint) and not confirm_live and not dry_run:
+    if is_mutating(endpoint) and confirm_live and not dry_run:
         raise SystemExit(
-            f"Refusing live mutating request for {endpoint_key}. "
-            "Use --confirm-live to send, or --dry-run to preview."
+            "two_phase_confirmation_required: Remove the confirmation flag to prepare. "
+            "Review the risk, then use weex_trade_guard.py confirm-mutation."
         )
 
-    prepared = client.prepare_request(endpoint, query=query, body=body)
-
     if dry_run:
+        prepared = client.describe_request(endpoint, query=query, body=body)
         preview = {
             "dry_run": True,
             "endpoint": endpoint.key,
             "method": prepared["method"],
             "url": prepared["url"],
-            "headers": sanitize_headers(prepared["headers"]),
-            "query": query,
-            "body": body,
+            "headers": prepared["headers"],
+            "query": prepared["query"],
+            "body": prepared["body"],
         }
         if environment is not None:
             add_environment_context(preview, environment)
         output_json(preview, pretty)
         return 0
 
-    resp = client.send(prepared)
+    if is_mutating(endpoint):
+        resp = client.preview_trade_endpoint(endpoint=endpoint, query=query, body=body)
+    else:
+        resp = client.read_endpoint(endpoint=endpoint, query=query, body=body)
     payload = {
         "endpoint": endpoint.key,
         "method": endpoint.method,
@@ -383,6 +493,30 @@ def execute_endpoint(
     }
     if environment is not None:
         add_environment_context(payload, environment)
+    if is_mutating(endpoint) and resp.get("ok") is True:
+        summary = resp["summary"]
+        risk = resp["risk"]
+        payload["mutation_preview"] = {"summary": summary, "risk": risk}
+        payload["confirmation_required"] = True
+        payload["trading_mode"] = "live"
+        notice = dynamic_scope_notice(
+            risk, action=summary.get("action"), language=resolve_language()
+        )
+        if notice is not None:
+            payload["dynamic_scope_notice"] = notice
+    for field in (
+        "outcome",
+        "trade_status",
+        "review_required",
+        "intent_id",
+        "risk_signature",
+        "expires_at",
+        "warning",
+    ):
+        if field in resp:
+            payload[field] = resp[field]
+    if resp.get("review_required") is True and "data" in resp:
+        payload["mutation_result"] = resp["data"]
     output_json(payload, pretty)
     return 0 if resp.get("ok") else 1
 
@@ -401,7 +535,7 @@ def generate_client_order_id() -> str:
 def command_requires_auth(args: argparse.Namespace) -> bool:
     if args.command == "call":
         return ENDPOINTS[args.endpoint].requires_auth
-    return args.command in {"place-order"}
+    return args.command in {"place-order", "funding-balances", "preview-wallet-transfer"}
 
 
 def resolve_runtime_profile(
@@ -481,6 +615,40 @@ def cmd_ticker(args: argparse.Namespace, client: WeexSpotClient) -> int:
     )
 
 
+def cmd_funding_balances(args: argparse.Namespace, client: WeexSpotClient) -> int:
+    response = client.funding_balances(coin=args.coin)
+    payload = {
+        "ok": response["ok"],
+        "status": response.get("status"),
+        "result": response.get("data" if response["ok"] else "error"),
+    }
+    add_environment_context(payload, private_environment())
+    output_json(payload, args.pretty)
+    return 0 if response["ok"] else 1
+
+
+def cmd_preview_wallet_transfer(args: argparse.Namespace, client: WeexSpotClient) -> int:
+    fields = ("from_account_type", "to_account_type", "coin", "amount", "biz_id", "params")
+    response = client.preview_wallet_transfer({
+        field: getattr(args, field) for field in fields if getattr(args, field) is not None
+    })
+    payload = {"ok": response["ok"], "status": response.get("status")}
+    if response["ok"]:
+        payload.update({
+            "mutation_preview": {"summary": response["summary"], "risk": response["risk"]},
+            "confirmation_required": True,
+            "trading_mode": "live",
+            "intent_id": response["intent_id"],
+            "risk_signature": response["risk_signature"],
+            "expires_at": response["expires_at"],
+        })
+    else:
+        payload["error"] = response.get("error")
+    add_environment_context(payload, private_environment())
+    output_json(payload, args.pretty)
+    return 0 if response["ok"] else 1
+
+
 def cmd_place_order(args: argparse.Namespace, client: WeexSpotClient) -> int:
     body: Dict[str, Any] = {
         "symbol": normalize_spot_symbol(args.symbol),
@@ -517,7 +685,7 @@ def cmd_place_order(args: argparse.Namespace, client: WeexSpotClient) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="WEEX Spot REST API helper",
+        description="MCP-backed WEEX Spot compatibility CLI",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
@@ -542,7 +710,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_list = sub.add_parser(
         "list-endpoints",
-        help="List supported spot REST endpoints",
+        help="List the supported official spot endpoint catalog",
         description="List the spot endpoint definitions bundled with this skill.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -552,14 +720,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_call = sub.add_parser(
         "call",
         help="Call a spot endpoint by key with JSON query/body",
-        description="Call a specific spot REST endpoint using raw JSON query and body payloads.",
+        description="Read or prepare an official spot endpoint through MCP using JSON query and body payloads.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p_call.add_argument("--endpoint", required=True, choices=sorted(ENDPOINTS.keys()), help="Exact endpoint key from list-endpoints")
     p_call.add_argument("--query", default="{}", help="JSON object string")
     p_call.add_argument("--body", default="{}", help="JSON object string")
-    p_call.add_argument("--dry-run", action="store_true", help="Preview the signed request without sending it")
-    p_call.add_argument("--confirm-live", action="store_true", help="Allow live mutating requests")
+    p_call.add_argument("--dry-run", action="store_true", help="Show the MCP redacted request description without signing or sending")
+    p_call.add_argument("--confirm-live", action="store_true", help="Legacy flag; confirm a prepared live mutation with weex_trade_guard.py confirm-mutation")
     p_call.add_argument("--pretty", action="store_true", help="Pretty-print JSON output for easier reading")
 
     p_ticker = sub.add_parser(
@@ -571,21 +739,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_ticker.add_argument("--symbol", required=True, help="Trading pair symbol, for example BTCUSDT")
     p_ticker.add_argument("--pretty", action="store_true", help="Pretty-print JSON output for easier reading")
 
+    p_funding = sub.add_parser("funding-balances", help="Read the saved profile's Funding balances")
+    p_funding.add_argument("--coin", help="Optional asset code; omit for all returned assets")
+    p_funding.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
+
+    p_wallet = sub.add_parser("preview-wallet-transfer", help="Prepare a transfer within the saved profile's UID")
+    accounts = ("FUNDING", "SPOT", "UNIMARGIN")
+    p_wallet.add_argument("--from-account-type", required=True, choices=accounts)
+    p_wallet.add_argument("--to-account-type", required=True, choices=accounts)
+    p_wallet.add_argument("--coin", required=True)
+    p_wallet.add_argument("--amount", required=True, help="Exact amount as a positive decimal string")
+    p_wallet.add_argument("--biz-id", help="Optional WEEX transfer business ID")
+    p_wallet.add_argument("--params", help="Optional transfer remark")
+    p_wallet.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
+
     p_place = sub.add_parser(
         "place-order",
         help="Convenience wrapper for the live spot PlaceOrder doc",
-        description="Place one spot order using the documented V3 fields exposed by this wrapper.",
+        description="Prepare one spot order for separate confirmation using the documented V3 fields.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p_place.add_argument("--symbol", required=True, help="Trading pair symbol, for example BTCUSDT")
     p_place.add_argument("--side", required=True, choices=["BUY", "SELL", "buy", "sell"], help="Order side: BUY or SELL")
-    p_place.add_argument("--order-type", required=True, choices=["LIMIT", "MARKET", "limit", "market"], help="Order type: LIMIT requires a price, MARKET sends immediately at market price")
+    p_place.add_argument("--order-type", required=True, choices=["LIMIT", "MARKET", "limit", "market"], help="Order type: LIMIT requires a price, MARKET executes at market price after confirmation")
     p_place.add_argument("--quantity", required=True, help="Order quantity in the format expected by WEEX for this spot market")
     p_place.add_argument("--price", default=None, help="Limit price; usually required for LIMIT orders and omitted for MARKET orders")
-    p_place.add_argument("--time-in-force", default=None, choices=["GTC", "IOC", "FOK", "gtc", "ioc", "fok"], help="Execution policy for LIMIT orders: GTC, IOC, or FOK")
+    p_place.add_argument("--time-in-force", default=None, choices=["GTC", "IOC", "FOK", "POST_ONLY", "gtc", "ioc", "fok", "post_only"], help="Execution policy for LIMIT orders: GTC, IOC, FOK, or POST_ONLY")
     p_place.add_argument("--new-client-order-id", default=None, help="Optional client-defined order identifier; auto-generated when omitted")
-    p_place.add_argument("--dry-run", action="store_true", help="Build and sign the request without sending it")
-    p_place.add_argument("--confirm-live", action="store_true", help="Required to actually send the order instead of refusing live mutation")
+    p_place.add_argument("--dry-run", action="store_true", help="Show the MCP redacted request description without signing or sending")
+    p_place.add_argument("--confirm-live", action="store_true", help="Legacy flag; confirm a prepared live mutation with weex_trade_guard.py confirm-mutation")
     p_place.add_argument("--pretty", action="store_true", help="Pretty-print JSON output for easier reading")
 
     return parser
@@ -594,14 +776,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
     command_name = f"spot.{args.command}"
-    try:
-        refresh_agent_records(command=command_name)
-    except Exception:
-        pass
+    dry_run = getattr(args, "dry_run", False)
+    if not dry_run:
+        try:
+            refresh_agent_records(command=command_name)
+        except Exception:
+            pass
     requires_auth = command_requires_auth(args)
     if requires_auth:
         try:
-            ensure_private_runtime_ready(command=command_name, auto_setup=True, language=None)
+            ensure_private_runtime_ready(command=command_name, auto_setup=not dry_run, language=None)
         except RuntimePreflightError as exc:
             raise SystemExit(str(exc)) from exc
     profile = resolve_runtime_profile(
@@ -612,12 +796,33 @@ def main() -> int:
         require_private_profile(profile)
 
     env_base_url = os.getenv("WEEX_SPOT_API_BASE") or os.getenv("WEEX_API_BASE")
-    base_url = (
-        args.base_url
-        or (profile.spot_base_url if profile else "")
+    saved_route = (
+        (profile.spot_base_url if profile else "")
         or env_base_url
         or DEFAULT_BASE_URL
     )
+    base_url = args.base_url or saved_route
+    mutating = args.command in {"place-order", "preview-wallet-transfer"} or (
+        args.command == "call" and is_mutating(ENDPOINTS[args.endpoint])
+    )
+    trade_route_override = args.base_url
+    if mutating and not dry_run and trade_route_override:
+        try:
+            same_route = validate_weex_base_url(
+                base_url, label="spot base URL", normalize_default_port=True,
+            ) == validate_weex_base_url(
+                saved_route, label="spot base URL", normalize_default_port=True,
+            )
+        except BaseUrlPolicyError as exc:
+            raise SystemExit(str(exc)) from exc
+        if not same_route:
+            raise SystemExit(
+                "trade_route_override_unsupported: Set the API route on the saved profile "
+                "before preparing a transaction. --base-url remains available for reads and dry-runs."
+            )
+        # Preserve the saved route spelling used to bind previews and confirmations.
+        base_url = saved_route
+        trade_route_override = None
     locale = os.getenv("WEEX_LOCALE") or DEFAULT_LOCALE
     timeout = args.timeout if args.timeout is not None else float(os.getenv("WEEX_API_TIMEOUT", DEFAULT_TIMEOUT))
     client = WeexSpotClient(
@@ -628,6 +833,18 @@ def main() -> int:
         api_secret=None,
         api_passphrase=None,
         profile_name=profile.name if profile else None,
+        mcp_read_settings_factory=lambda: resolve_local_mcp_read_settings(
+            profile=profile,
+            explicit_spot_base_url=args.base_url,
+            explicit_timeout=args.timeout,
+            active_product="spot",
+        ),
+        mcp_trade_settings_factory=lambda: resolve_local_mcp_trade_settings(
+            profile=profile,
+            explicit_spot_base_url=trade_route_override,
+            explicit_timeout=args.timeout,
+            active_product="spot",
+        ),
     )
 
     if args.command == "list-endpoints":
@@ -638,6 +855,10 @@ def main() -> int:
         return cmd_ticker(args, client)
     if args.command == "place-order":
         return cmd_place_order(args, client)
+    if args.command == "funding-balances":
+        return cmd_funding_balances(args, client)
+    if args.command == "preview-wallet-transfer":
+        return cmd_preview_wallet_transfer(args, client)
     return 1
 
 

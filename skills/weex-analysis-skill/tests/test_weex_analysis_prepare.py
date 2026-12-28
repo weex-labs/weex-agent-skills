@@ -209,12 +209,14 @@ class PrepareReplayTests(unittest.TestCase):
             "notice": "This operation targets WEEX futures demo mode.",
         }
         payload["account_scope"] = "sim_futures"
+        payload["amount_asset"] = "USDT"
 
         result = prep.prepare_replay_payload(payload, symbols={"BTCUSDT"})
 
         self.assertEqual(result["trading_mode"], "demo")
         self.assertEqual(result["environment"], payload["environment"])
         self.assertEqual(result["account_scope"], "sim_futures")
+        self.assertEqual(result["amount_asset"], "USDT")
 
     def test_prepare_replay_account_scope_filter_inherits_top_level_scope(self) -> None:
         payload = {
@@ -421,6 +423,34 @@ class PrepareReplayTests(unittest.TestCase):
         self.assertEqual(result["closed_trade_count"], 1)
         self.assertEqual(len(result["orders"]), 2)
         self.assertEqual(len(result["fills"]), 2)
+
+    def test_prepare_replay_cli_preserves_language_for_analysis_text(self) -> None:
+        for fields, mode_label in (
+            ({"language": "zh"}, "模拟盘"),
+            ({"locale": "zh"}, "模拟盘"),
+            ({"language": "en", "locale": "zh"}, "demo trading"),
+        ):
+            with self.subTest(fields=fields):
+                payload = {**_make_replay_payload(), "trading_mode": "demo", **fields}
+                prepared = subprocess.run(
+                    [sys.executable, str(SCRIPTS / "weex_analysis_prepare.py"), "prepare-replay"],
+                    cwd=ROOT,
+                    input=json.dumps(payload),
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(prepared.returncode, 0, prepared.stderr)
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPTS / "weex_analysis_cli.py"), "analyze-replay", "--format", "text"],
+                    cwd=ROOT,
+                    input=prepared.stdout,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"Trading Mode: {mode_label}", result.stdout)
 
 
 if __name__ == "__main__":

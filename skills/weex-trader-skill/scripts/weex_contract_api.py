@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
-"""WEEX Contract REST API helper.
+"""MCP-backed WEEX Contract compatibility CLI.
 
 - Endpoint definitions loaded from references/contract-api-definitions.json
-- Private auth from a secure saved profile
+- Private operations delegated through the verified Local MCP gateway
 - Supports generic endpoint calls and deterministic convenience commands
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
-import hmac
 import json
 import os
 import secrets
@@ -19,14 +16,29 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib import error, parse, request
 
 from weex_agent_state import RuntimePreflightError, ensure_private_runtime_ready, refresh_agent_records
+from weex_mcp_read_compat import (
+    McpReadCompatibilityError,
+    McpReadFacade,
+    effective_futures_path,
+    resolve_local_mcp_read_settings,
+)
+from weex_mcp_trade_compat import (
+    McpTradeCompatibilityError,
+    McpTradeFacade,
+    dynamic_scope_notice,
+    resolve_local_mcp_trade_settings,
+)
 from weex_profile_language import resolve_language
-from weex_url_policy import BaseUrlPolicyError, open_weex_request, validate_weex_base_url
+from weex_url_policy import (
+    BaseUrlPolicyError,
+    FUTURES_DEMO_API_ORIGINS,
+    uses_futures_production_hostname,
+    validate_weex_base_url,
+)
 
 ProfileError = RuntimeError
-load_profile_credentials = None
 resolve_profile = None
 
 
@@ -44,12 +56,12 @@ PRIVATE_PROFILE_REQUIRED_MESSAGE = (
     "scripts/weex_profile_manager.py or scripts/weex_profiles.py, or pass --profile <name>."
 )
 PROFILE_RUNTIME_DEPENDENCY_MISSING = (
-    "Unable to enable saved-profile support for the WEEX Contract REST API helper "
+    "Unable to enable saved-profile support for the MCP-backed WEEX Contract CLI "
     "because Python dependency '{module_name}' is missing. Run scripts/weex_runtime_setup.py --pretty "
     "or install requirements.lock with --require-hashes using this interpreter and retry."
 )
 PROFILE_RUNTIME_UNAVAILABLE = (
-    "Unable to enable saved-profile support for the WEEX Contract REST API helper "
+    "Unable to enable saved-profile support for the MCP-backed WEEX Contract CLI "
     "because its runtime dependencies are unavailable."
 )
 
@@ -100,15 +112,14 @@ ENDPOINTS = load_endpoint_map()
 
 
 def _load_profile_runtime_dependencies() -> None:
-    global ProfileError, load_profile_credentials, resolve_profile
+    global ProfileError, resolve_profile
 
-    if load_profile_credentials is not None and resolve_profile is not None:
+    if resolve_profile is not None:
         return
 
     try:
         from weex_profile_store import (
             ProfileError as profile_error_type,
-            load_profile_credentials as load_profile_credentials_fn,
             resolve_profile as resolve_profile_fn,
         )
     except ModuleNotFoundError as exc:
@@ -118,7 +129,6 @@ def _load_profile_runtime_dependencies() -> None:
         raise SystemExit(PROFILE_RUNTIME_UNAVAILABLE) from exc
 
     ProfileError = profile_error_type
-    load_profile_credentials = load_profile_credentials_fn
     resolve_profile = resolve_profile_fn
 
 
@@ -142,12 +152,6 @@ def parse_json_arg(raw: str, arg_name: str) -> Dict[str, Any]:
     return parsed
 
 
-def compact_json(value: Optional[Dict[str, Any]]) -> str:
-    if not value:
-        return ""
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
-
-
 class WeexContractClient:
     def __init__(
         self,
@@ -159,6 +163,11 @@ class WeexContractClient:
         api_passphrase: Optional[str],
         profile_name: Optional[str] = None,
         user_agent: str = "weex-trader-skill-contract/1.0",
+        mcp_read_settings: Any | None = None,
+        mcp_read_settings_factory: Any | None = None,
+        mcp_read_facade: Any | None = None,
+        mcp_trade_settings_factory: Any | None = None,
+        mcp_trade_facade: Any | None = None,
     ) -> None:
         try:
             self.base_url = validate_weex_base_url(base_url, label="contract base URL")
@@ -166,154 +175,234 @@ class WeexContractClient:
             raise SystemExit(str(exc)) from exc
         self.timeout = timeout
         self.locale = locale
-        self.api_key = api_key
-        self.api_secret = api_secret
-        self.api_passphrase = api_passphrase
         self.profile_name = profile_name
         self.user_agent = user_agent
+        self.mcp_read_settings = mcp_read_settings
+        self.mcp_read_settings_factory = mcp_read_settings_factory
+        self.mcp_read_facade = mcp_read_facade
+        self.mcp_trade_settings_factory = mcp_trade_settings_factory
+        self.mcp_trade_facade = mcp_trade_facade
 
-    def _require_auth(self) -> None:
-        _load_profile_runtime_dependencies()
-        if self.profile_name and (not self.api_key or not self.api_secret or not self.api_passphrase):
-            try:
-                creds = load_profile_credentials(self.profile_name)
-            except ProfileError as exc:
-                raise SystemExit(str(exc)) from exc
-            self.api_key = creds.api_key
-            self.api_secret = creds.api_secret
-            self.api_passphrase = creds.api_passphrase
-        missing = []
-        if not self.api_key:
-            missing.append("API Key")
-        if not self.api_secret:
-            missing.append("Secret Key")
-        if not self.api_passphrase:
-            missing.append("Passphrase")
-        if missing:
-            if self.profile_name:
-                raise SystemExit(
-                    f"Missing private API credentials in profile '{self.profile_name}'. "
-                    "Update the saved profile with scripts/weex_profile_manager.py "
-                    "or scripts/weex_profiles.py and retry: "
-                    + ", ".join(missing)
+    def read_endpoint(
+        self,
+        *,
+        endpoint: Endpoint,
+        query: Dict[str, Any],
+        body: Dict[str, Any],
+        reconciliation_binding: dict[str, str] | None = None,
+    ) -> Dict[str, Any]:
+        if endpoint.mutating:
+            raise SystemExit("Trade endpoints are not available through the read-only MCP facade.")
+        try:
+            if self.mcp_read_settings is None and self.mcp_read_settings_factory is not None:
+                self.mcp_read_settings = self.mcp_read_settings_factory()
+            if self.mcp_read_facade is None and self.mcp_read_settings is not None:
+                self.mcp_read_facade = McpReadFacade(settings=self.mcp_read_settings)
+            if self.mcp_read_facade is None:
+                return {
+                    "ok": False,
+                    "status": None,
+                    "error": {
+                        "code": "mcp_read_unavailable",
+                        "message": "The verified MCP read facade is not configured.",
+                    },
+                }
+            return self.mcp_read_facade.execute(
+                product="contract",
+                endpoint=endpoint,
+                query=query,
+                body=body,
+                **({"reconciliation_binding": reconciliation_binding} if reconciliation_binding is not None else {}),
+            )
+        except McpReadCompatibilityError as exc:
+            return {
+                "ok": False,
+                "status": None,
+                "error": {"code": exc.code, "message": exc.message},
+            }
+
+    def trade_endpoint(
+        self,
+        *,
+        endpoint: Endpoint,
+        query: Dict[str, Any],
+        body: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        if not endpoint.mutating:
+            raise SystemExit("Read endpoints are not available through the MCP Trade facade.")
+        preview = self.preview_trade_endpoint(endpoint=endpoint, query=query, body=body)
+        if preview.get("ok") is not True:
+            return preview
+        return self.confirm_trade_preview(preview["preview"])
+
+    def preview_trade_endpoint(
+        self,
+        *,
+        endpoint: Endpoint,
+        query: Dict[str, Any],
+        body: Dict[str, Any],
+        expected_position: Dict[str, Any] | None = None,
+    ) -> Dict[str, Any]:
+        if not endpoint.mutating:
+            raise SystemExit("Read endpoints are not available through the MCP Trade facade.")
+        try:
+            if self.mcp_trade_facade is None and self.mcp_trade_settings_factory is not None:
+                self.mcp_trade_facade = McpTradeFacade(
+                    settings=self.mcp_trade_settings_factory()
                 )
-            raise SystemExit(PRIVATE_PROFILE_REQUIRED_MESSAGE)
+            if self.mcp_trade_facade is None:
+                return {
+                    "ok": False,
+                    "status": None,
+                    "error": {
+                        "code": "mcp_trade_unavailable",
+                        "message": "The verified MCP Trade facade is not configured.",
+                    },
+                    "trade_status": "NOT_SENT",
+                    "review_required": False,
+                }
+            return self.mcp_trade_facade.preview(
+                product="contract",
+                endpoint=endpoint,
+                query=query,
+                body=body,
+                **({"expected_position": expected_position} if expected_position is not None else {}),
+            )
+        except McpTradeCompatibilityError as exc:
+            return {
+                "ok": False,
+                "status": None,
+                "error": {"code": exc.code, "message": exc.message},
+                "trade_status": "NOT_SENT",
+                "review_required": False,
+            }
 
-    def _sign(self, timestamp_ms: str, method: str, path: str, query_string: str, body_str: str) -> str:
-        # Per WEEX docs, message = timestamp + method + requestPath + (?queryString) + body
-        message = f"{timestamp_ms}{method}{path}"
-        if query_string:
-            message += f"?{query_string}"
-        message += body_str
-        digest = hmac.new(
-            self.api_secret.encode("utf-8"),
-            message.encode("utf-8"),
-            hashlib.sha256,
-        ).digest()
-        return base64.b64encode(digest).decode("utf-8")
+    def confirm_trade_preview(self, preview: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            if self.mcp_trade_facade is None and self.mcp_trade_settings_factory is not None:
+                self.mcp_trade_facade = McpTradeFacade(
+                    settings=self.mcp_trade_settings_factory()
+                )
+            if self.mcp_trade_facade is None:
+                return {
+                    "ok": False,
+                    "status": None,
+                    "error": {
+                        "code": "mcp_trade_unavailable",
+                        "message": "The verified MCP Trade facade is not configured.",
+                    },
+                    "trade_status": "NOT_SENT",
+                    "review_required": False,
+                }
+            if preview.get("product") != "contract":
+                raise McpTradeCompatibilityError(
+                    "preview_binding_mismatch",
+                    "The saved MCP Trade preview product does not match Contract.",
+                )
+            return self.mcp_trade_facade.confirm(preview)
+        except McpTradeCompatibilityError as exc:
+            return {
+                "ok": False,
+                "status": None,
+                "error": {"code": exc.code, "message": exc.message},
+                "trade_status": "NOT_SENT",
+                "review_required": False,
+            }
 
-    def prepare_request(
+    def confirm_trade_intent(
+        self,
+        *,
+        intent_id: str,
+        prepared_artifact_digest: str,
+    ) -> Dict[str, Any]:
+        try:
+            if self.mcp_trade_facade is None and self.mcp_trade_settings_factory is not None:
+                self.mcp_trade_facade = McpTradeFacade(
+                    settings=self.mcp_trade_settings_factory()
+                )
+            if self.mcp_trade_facade is None:
+                raise McpTradeCompatibilityError(
+                    "mcp_trade_unavailable",
+                    "The verified MCP Trade facade is not configured.",
+                )
+            return self.mcp_trade_facade.confirm_intent(
+                intent_id=intent_id,
+                prepared_artifact_digest=prepared_artifact_digest,
+            )
+        except McpTradeCompatibilityError as exc:
+            return {
+                "ok": False,
+                "status": None,
+                "error": {"code": exc.code, "message": exc.message},
+                "trade_status": "NOT_SENT",
+                "review_required": False,
+            }
+
+    def reconcile_trade_intent(self, *, intent_id: str) -> Dict[str, Any]:
+        try:
+            if self.mcp_trade_facade is None and self.mcp_trade_settings_factory is not None:
+                self.mcp_trade_facade = McpTradeFacade(
+                    settings=self.mcp_trade_settings_factory()
+                )
+            if self.mcp_trade_facade is None:
+                raise McpTradeCompatibilityError(
+                    "mcp_trade_unavailable",
+                    "The verified MCP Trade facade is not configured.",
+                )
+            return self.mcp_trade_facade.reconcile_intent(intent_id)
+        except McpTradeCompatibilityError as exc:
+            return {
+                "ok": False,
+                "status": None,
+                "error": {"code": exc.code, "message": exc.message},
+                "trade_status": "NOT_SENT",
+                "review_required": False,
+            }
+
+    def describe_request(
         self,
         endpoint: Endpoint,
         query: Optional[Dict[str, Any]] = None,
         body: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        method = endpoint.method.upper()
         q = query or {}
         b = body or {}
-        if method == "GET" and b:
+        if endpoint.method.upper() == "GET" and b:
             raise SystemExit(GET_BODY_UNSUPPORTED_MESSAGE)
-        if endpoint.request_transport == "query" and b:
-            raise SystemExit(
-                f"request_transport_mismatch: {endpoint.key} requires query fields; "
-                "pass them with --query and leave --body empty"
-            )
-        if endpoint.request_transport == "body" and q:
-            raise SystemExit(
-                f"request_transport_mismatch: {endpoint.key} requires a JSON body; "
-                "pass fields with --body and leave --query empty"
-            )
-        query_string = parse.urlencode(q, doseq=True)
-        body_str = compact_json(b)
-
-        headers = {
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "locale": self.locale,
-            "User-Agent": self.user_agent,
-        }
-
-        if endpoint.auth:
-            self._require_auth()
-            timestamp_ms = str(int(time.time() * 1000))
-            sign = self._sign(timestamp_ms, method, endpoint.path, query_string, body_str)
-            headers.update(
-                {
-                    "ACCESS-KEY": self.api_key,
-                    "ACCESS-PASSPHRASE": self.api_passphrase,
-                    "ACCESS-TIMESTAMP": timestamp_ms,
-                    "ACCESS-SIGN": sign,
-                }
-            )
-
-        url = f"{self.base_url}{endpoint.path}"
-        if query_string:
-            url = f"{url}?{query_string}"
-
-        data = body_str.encode("utf-8") if body_str and method != "GET" else None
-
-        return {
-            "method": method,
-            "url": url,
-            "headers": headers,
-            "data": data,
-            "query": q,
-            "body": b,
-        }
-
-    def send(self, prepared: Dict[str, Any]) -> Dict[str, Any]:
-        req = request.Request(
-            url=prepared["url"],
-            method=prepared["method"],
-            data=prepared["data"],
-            headers=prepared["headers"],
-        )
         try:
-            with open_weex_request(req, timeout=self.timeout, headers=prepared["headers"]) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                try:
-                    payload = json.loads(raw)
-                except json.JSONDecodeError:
-                    payload = {"raw": raw}
-                return {"ok": True, "status": resp.status, "data": payload}
-        except error.HTTPError as exc:
-            raw = exc.read().decode("utf-8", errors="replace")
-            try:
-                payload = json.loads(raw)
-            except json.JSONDecodeError:
-                payload = {"raw": raw}
-            return {
-                "ok": False,
-                "status": exc.code,
-                "error": payload,
-            }
-        except error.URLError as exc:
-            return {
-                "ok": False,
-                "status": None,
-                "error": {"message": str(exc)},
-            }
-
-
-def sanitize_headers(headers: Dict[str, str]) -> Dict[str, str]:
-    result = dict(headers)
-    if "ACCESS-KEY" in result:
-        result["ACCESS-KEY"] = "***"
-    if "ACCESS-PASSPHRASE" in result:
-        result["ACCESS-PASSPHRASE"] = "***"
-    if "ACCESS-SIGN" in result:
-        result["ACCESS-SIGN"] = "***"
-    return result
+            if endpoint.mutating:
+                if self.mcp_trade_facade is None and self.mcp_trade_settings_factory is not None:
+                    self.mcp_trade_facade = McpTradeFacade(
+                        settings=self.mcp_trade_settings_factory()
+                    )
+                if self.mcp_trade_facade is None:
+                    raise McpTradeCompatibilityError(
+                        "mcp_trade_unavailable",
+                        "The verified MCP Trade facade is not configured.",
+                    )
+                return self.mcp_trade_facade.describe(
+                    product="contract",
+                    endpoint=endpoint,
+                    query=q,
+                    body=b,
+                )
+            if self.mcp_read_settings is None and self.mcp_read_settings_factory is not None:
+                self.mcp_read_settings = self.mcp_read_settings_factory()
+            if self.mcp_read_facade is None and self.mcp_read_settings is not None:
+                self.mcp_read_facade = McpReadFacade(settings=self.mcp_read_settings)
+            if self.mcp_read_facade is None:
+                raise McpReadCompatibilityError(
+                    "mcp_read_unavailable",
+                    "The verified MCP read facade is not configured.",
+                )
+            return self.mcp_read_facade.describe(
+                product="contract",
+                endpoint=endpoint,
+                query=q,
+                body=b,
+            )
+        except (McpReadCompatibilityError, McpTradeCompatibilityError) as exc:
+            raise SystemExit(f"{exc.code}: {exc.message}") from exc
 
 
 def output_json(payload: Dict[str, Any], pretty: bool) -> None:
@@ -391,18 +480,17 @@ def validate_confirm_flags(
 ) -> None:
     if confirm_live and confirm_demo:
         raise SystemExit("confirm_flag_mode_mismatch: pass only one of --confirm-live or --confirm-demo")
-    if not endpoint.mutating or dry_run:
+    if not endpoint.mutating or dry_run or not (confirm_live or confirm_demo):
         return
-    if trading_mode == "demo":
-        if not confirm_demo or confirm_live:
-            raise SystemExit(
-                f"confirm_flag_mode_mismatch: demo mutating request for {endpoint.key} requires --confirm-demo"
-            )
-        return
-    if not confirm_live or confirm_demo:
+    if confirm_demo != (trading_mode == "demo"):
         raise SystemExit(
-            f"confirm_flag_mode_mismatch: live mutating request for {endpoint.key} requires --confirm-live"
+            f"confirm_flag_mode_mismatch: {trading_mode} mutating request for "
+            f"{endpoint.key} requires --confirm-{trading_mode}"
         )
+    raise SystemExit(
+        "two_phase_confirmation_required: Remove the confirmation flag to prepare. "
+        "Review the risk, then use weex_trade_guard.py confirm-mutation."
+    )
 
 
 def _upper_body_value(body: Dict[str, Any], *keys: str) -> str:
@@ -501,38 +589,81 @@ def execute_endpoint(
     validate_pending_order_routing(endpoint, body)
     validate_endpoint_constraints(endpoint, query, body)
 
-    prepared = client.prepare_request(
-        endpoint,
-        query=query,
-        body=body,
-    )
+    base_url = getattr(client, "base_url", "")
+    if endpoint.auth and mode == "demo" and uses_futures_production_hostname(base_url):
+        raise SystemExit(
+            "legacy_demo_route_removed: The old production simulation endpoints were retired. "
+            "Use a saved profile bound to https://api-sim.weex.com."
+        )
+    if endpoint.auth and mode != "demo" and base_url in FUTURES_DEMO_API_ORIGINS:
+        raise SystemExit("demo_route_requires_demo_mode: The official futures simulation route requires demo trading.")
     environment = environment_for_mode(mode) if endpoint.auth else None
     if dry_run:
+        prepared = client.describe_request(
+            endpoint,
+            query=query,
+            body=body,
+        )
         preview = {
             "dry_run": True,
             "endpoint": endpoint.key,
             "method": prepared["method"],
             "url": prepared["url"],
-            "headers": sanitize_headers(prepared["headers"]),
-            "query": query,
-            "body": body,
+            "headers": prepared["headers"],
+            "query": prepared["query"],
+            "body": prepared["body"],
         }
         if environment is not None:
             add_environment_context(preview, environment)
         output_json(preview, pretty)
         return 0
 
-    response = client.send(prepared)
+    if endpoint.mutating:
+        response = client.preview_trade_endpoint(
+            endpoint=endpoint,
+            query=query,
+            body=body,
+        )
+    else:
+        response = client.read_endpoint(
+            endpoint=endpoint,
+            query=query,
+            body=body,
+        )
     payload = {
         "endpoint": endpoint.key,
         "method": endpoint.method,
-        "path": endpoint.path,
+        "path": effective_futures_path(endpoint.key, endpoint.path, base_url),
         "status": response.get("status"),
         "ok": response.get("ok"),
         "result": response.get("data") if response.get("ok") else response.get("error"),
     }
     if environment is not None:
         add_environment_context(payload, environment)
+    if endpoint.mutating and response.get("ok") is True:
+        summary = response["summary"]
+        risk = response["risk"]
+        payload["mutation_preview"] = {"summary": summary, "risk": risk}
+        payload["confirmation_required"] = True
+        payload["trading_mode"] = mode
+        notice = dynamic_scope_notice(
+            risk, action=summary.get("action"), language=resolve_language()
+        )
+        if notice is not None:
+            payload["dynamic_scope_notice"] = notice
+    for field in (
+        "outcome",
+        "trade_status",
+        "review_required",
+        "intent_id",
+        "risk_signature",
+        "expires_at",
+        "warning",
+    ):
+        if field in response:
+            payload[field] = response[field]
+    if response.get("review_required") is True and "data" in response:
+        payload["mutation_result"] = response["data"]
     output_json(payload, pretty)
     return 0 if response.get("ok") else 1
 
@@ -658,7 +789,7 @@ def cmd_place_order(args: argparse.Namespace, client: WeexContractClient) -> int
     mode = normalize_trading_mode(args.trading_mode)
     body_symbol = (
         normalize_contract_demo_trade_symbol(args.symbol)
-        if mode == "demo"
+        if mode == "demo" and getattr(client, "base_url", "") not in FUTURES_DEMO_API_ORIGINS
         else normalize_contract_trade_symbol(args.symbol)
     )
     body: Dict[str, Any] = {
@@ -780,13 +911,13 @@ def add_trading_mode_argument(parser: argparse.ArgumentParser) -> None:
 
 
 def add_confirm_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--confirm-live", action="store_true", help="Allow live mutating requests")
-    parser.add_argument("--confirm-demo", action="store_true", help="Allow demo mutating requests")
+    parser.add_argument("--confirm-live", action="store_true", help="Legacy flag; confirm a prepared live mutation with weex_trade_guard.py confirm-mutation")
+    parser.add_argument("--confirm-demo", action="store_true", help="Legacy flag; confirm a prepared demo mutation with weex_trade_guard.py confirm-mutation")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="WEEX Contract REST API helper",
+        description="MCP-backed WEEX Contract compatibility CLI",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
@@ -811,7 +942,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_list = sub.add_parser(
         "list-endpoints",
-        help="List all supported contract REST endpoints",
+        help="List the supported official contract endpoint catalog",
         description="List the contract endpoint definitions bundled with this skill.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -821,13 +952,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_call = sub.add_parser(
         "call",
         help="Call an endpoint by key with JSON query/body",
-        description="Call a specific contract REST endpoint using raw JSON query and body payloads.",
+        description="Read or prepare an official contract endpoint through MCP using JSON query and body payloads.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p_call.add_argument("--endpoint", required=True, choices=sorted(ENDPOINTS.keys()), help="Exact endpoint key from list-endpoints")
     p_call.add_argument("--query", default="{}", help="JSON object string")
     p_call.add_argument("--body", default="{}", help="JSON object string")
-    p_call.add_argument("--dry-run", action="store_true", help="Preview signed request without sending")
+    p_call.add_argument("--dry-run", action="store_true", help="Show the MCP redacted request description without signing or sending")
     add_trading_mode_argument(p_call)
     add_confirm_arguments(p_call)
     p_call.add_argument("--pretty", action="store_true", help="Pretty-print JSON output for easier reading")
@@ -835,13 +966,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_place = sub.add_parser(
         "place-order",
         help="Convenience wrapper for the live contract PlaceOrder doc",
-        description="Place one contract order using the documented V3 fields exposed by this wrapper.",
+        description="Prepare one contract order for separate confirmation using the documented V3 fields.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p_place.add_argument("--symbol", required=True, help="Trading pair symbol, for example BTCUSDT or ETHUSDT")
     p_place.add_argument("--side", required=True, choices=["BUY", "SELL", "buy", "sell"], help="Order side: BUY opens/adds long exposure, SELL opens/adds short exposure depending on position side")
     p_place.add_argument("--position-side", required=True, choices=["LONG", "SHORT", "long", "short"], help="Position direction for the contract order")
-    p_place.add_argument("--type", dest="order_type", required=True, choices=["LIMIT", "MARKET", "limit", "market"], help="Order type: LIMIT requires a price, MARKET sends immediately at market price")
+    p_place.add_argument("--type", dest="order_type", required=True, choices=["LIMIT", "MARKET", "limit", "market"], help="Order type: LIMIT requires a price, MARKET executes at market price after confirmation")
     p_place.add_argument("--quantity", required=True, help="Order quantity as expected by WEEX for this contract")
     p_place.add_argument("--price", default=None, help="Limit price; usually required for LIMIT orders and omitted for MARKET orders")
     p_place.add_argument("--time-in-force", default=None, choices=["GTC", "IOC", "FOK", "POST_ONLY", "gtc", "ioc", "fok", "post_only"], help="Execution policy for LIMIT orders: GTC, IOC, FOK, or POST_ONLY")
@@ -850,7 +981,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_place.add_argument("--sl-trigger-price", default=None, help="Optional stop-loss trigger price")
     p_place.add_argument("--tp-working-type", default=None, choices=["CONTRACT_PRICE", "MARK_PRICE", "contract_price", "mark_price"], help="Price source used to evaluate the take-profit trigger")
     p_place.add_argument("--sl-working-type", default=None, choices=["CONTRACT_PRICE", "MARK_PRICE", "contract_price", "mark_price"], help="Price source used to evaluate the stop-loss trigger")
-    p_place.add_argument("--dry-run", action="store_true", help="Build and sign the request without sending it")
+    p_place.add_argument("--dry-run", action="store_true", help="Show the MCP redacted request description without signing or sending")
     add_trading_mode_argument(p_place)
     add_confirm_arguments(p_place)
     p_place.add_argument("--pretty", action="store_true", help="Pretty-print JSON output for easier reading")
@@ -858,13 +989,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_cancel = sub.add_parser(
         "cancel-order",
         help="Convenience wrapper for the live contract CancelOrder doc",
-        description="Cancel one contract order by WEEX order id or client order id.",
+        description="Prepare cancellation of one contract order by WEEX order id or client order id.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p_cancel.add_argument("--order-id", default=None, help="WEEX order id to cancel")
     p_cancel.add_argument("--client-oid", default=None, help="Client order id to cancel when you do not have the WEEX order id")
-    p_cancel.add_argument("--dry-run", action="store_true", help="Build and sign the cancel request without sending it")
-    p_cancel.add_argument("--confirm-live", action="store_true", help="Allow the live cancel request")
+    p_cancel.add_argument("--dry-run", action="store_true", help="Show the MCP redacted cancel description without signing or sending")
+    p_cancel.add_argument("--confirm-live", action="store_true", help="Legacy flag; confirm a prepared live mutation with weex_trade_guard.py confirm-mutation")
     p_cancel.add_argument("--pretty", action="store_true", help="Pretty-print JSON output for easier reading")
 
     p_ticker = sub.add_parser(
@@ -894,15 +1025,17 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     command_name = f"contract.{args.command}"
-    try:
-        refresh_agent_records(command=command_name)
-    except Exception:
-        pass
+    dry_run = getattr(args, "dry_run", False)
+    if not dry_run:
+        try:
+            refresh_agent_records(command=command_name)
+        except Exception:
+            pass
 
     requires_auth = command_requires_auth(args)
     if requires_auth:
         try:
-            ensure_private_runtime_ready(command=command_name, auto_setup=True, language=None)
+            ensure_private_runtime_ready(command=command_name, auto_setup=not dry_run, language=None)
         except RuntimePreflightError as exc:
             raise SystemExit(str(exc)) from exc
     profile = resolve_runtime_profile(
@@ -912,16 +1045,53 @@ def main() -> int:
     if requires_auth:
         require_private_profile(profile)
 
-    env_base_url = os.getenv("WEEX_CONTRACT_API_BASE") or os.getenv("WEEX_API_BASE")
-    base_url = (
-        args.base_url
-        or (profile.contract_base_url if profile else "")
-        or env_base_url
-        or DEFAULT_BASE_URL
+    trading_mode = normalize_trading_mode(getattr(args, "trading_mode", DEFAULT_TRADING_MODE))
+    if trading_mode == "demo":
+        try:
+            saved_route = resolve_local_mcp_read_settings(
+                profile=profile, active_product="contract", trading_mode=trading_mode,
+                explicit_timeout=args.timeout, signed_demo=requires_auth,
+            ).futures_base_url
+            base_url = saved_route if not args.base_url else resolve_local_mcp_read_settings(
+                profile=profile, active_product="contract", trading_mode=trading_mode,
+                explicit_futures_base_url=args.base_url, explicit_timeout=args.timeout, signed_demo=requires_auth,
+            ).futures_base_url
+        except McpReadCompatibilityError as exc:
+            endpoint = ENDPOINTS[args.endpoint if args.command == "call" else "sim.transaction.place_order"]
+            payload = {
+                "endpoint": endpoint.key, "method": endpoint.method, "status": None, "ok": False,
+                "result": {"code": exc.code, "message": exc.message},
+            }
+            add_environment_context(payload, environment_for_mode(trading_mode))
+            output_json(payload, args.pretty)
+            return 1
+    else:
+        env_base_url = os.getenv("WEEX_CONTRACT_API_BASE") or os.getenv("WEEX_API_BASE")
+        saved_route = (profile.contract_base_url if profile else "") or env_base_url or DEFAULT_BASE_URL
+        base_url = args.base_url or saved_route
+    mutating = args.command in {"place-order", "cancel-order"} or (
+        args.command == "call" and ENDPOINTS[args.endpoint].mutating
     )
+    trade_route_override = args.base_url
+    if mutating and not args.dry_run and trade_route_override:
+        try:
+            same_route = validate_weex_base_url(
+                base_url, label="contract base URL", normalize_default_port=True,
+            ) == validate_weex_base_url(
+                saved_route, label="contract base URL", normalize_default_port=True,
+            )
+        except BaseUrlPolicyError as exc:
+            raise SystemExit(str(exc)) from exc
+        if not same_route:
+            raise SystemExit(
+                "trade_route_override_unsupported: Set the API route on the saved profile "
+                "before preparing a transaction. --base-url remains available for reads and dry-runs."
+            )
+        # Preserve the saved route spelling used to bind previews and confirmations.
+        base_url = saved_route
+        trade_route_override = None
     locale = os.getenv("WEEX_LOCALE") or DEFAULT_LOCALE
     timeout = args.timeout if args.timeout is not None else float(os.getenv("WEEX_API_TIMEOUT", DEFAULT_TIMEOUT))
-
     client = WeexContractClient(
         base_url=base_url,
         timeout=timeout,
@@ -930,6 +1100,21 @@ def main() -> int:
         api_secret=None,
         api_passphrase=None,
         profile_name=profile.name if profile else None,
+        mcp_read_settings_factory=lambda: resolve_local_mcp_read_settings(
+            profile=profile,
+            explicit_futures_base_url=args.base_url,
+            explicit_timeout=args.timeout,
+            active_product="contract",
+            trading_mode=trading_mode,
+            signed_demo=requires_auth,
+        ),
+        mcp_trade_settings_factory=lambda: resolve_local_mcp_trade_settings(
+            profile=profile,
+            explicit_futures_base_url=trade_route_override,
+            explicit_timeout=args.timeout,
+            active_product="contract",
+            trading_mode=trading_mode,
+        ),
     )
 
     if args.command == "list-endpoints":

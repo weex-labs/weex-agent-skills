@@ -17,9 +17,14 @@ from typing import Any, Callable
 from weex_auto_trade_state import (
     AutoTradeState,
     StateConflictError,
+    StateMigrationRequiredError,
+    StateRestoreAccountBindingError,
     build_verified_usage_evidence,
 )
 from weex_trade_guard import (
+    _format_zh_bound_batch_orders,
+    _manual_mutation_preview_fields,
+    _read_existing_auto_submission,
     _validate_official_order_semantics,
     resolve_official_auto_trade_operation,
     submit_authorized_order,
@@ -27,6 +32,7 @@ from weex_trade_guard import (
 
 
 STATE_DB_NAME = "authorization-state.sqlite3"
+_STATE_MIGRATION_COMMANDS = ("migration-status", "migrate-state")
 MAX_INPUT_BYTES = 1_048_576
 RAW_CREDENTIAL_KEYS = frozenset(
     {
@@ -99,6 +105,22 @@ COMMAND_SCHEMAS: dict[str, tuple[set[str], set[str]]] = {
 }
 
 
+_AUTHORIZATION_REFUSALS = frozenset({
+    "AUTHORIZATION_NOT_ACTIVE",
+    "SCOPE_MISMATCH",
+    "SINGLE_LIMIT_EXCEEDED",
+    "TOTAL_LIMIT_EXCEEDED",
+})
+_AUTHORIZATION_HINT = (
+    "如需取消二次确认功能，可申请自动交易授权。授权后，在指定交易类型、交易对、"
+    "单笔金额和有效期范围内，下单无需逐笔确认。发送“申请自动交易授权”即可开始配置。"
+)
+
+
+class _ManualPreviewSlotOccupied(Exception):
+    pass
+
+
 class FacadeError(ValueError):
     def __init__(self, code: str, message: str, next_action: str) -> None:
         super().__init__(message)
@@ -123,18 +145,22 @@ class AutoTradeFacade:
         auto_trade_runtime_factory: Callable[[Any], Any] | None = None,
         reconciliation_provider: Callable[[dict[str, Any], Any], dict[str, Any]] | None = None,
         usage_resolution_provider: Callable[[dict[str, Any], Any], dict[str, Any]] | None = None,
+        manual_intent_builder: Callable[..., dict[str, Any] | None] | None = None,
         manual_intent_writer: Callable[[dict[str, Any]], Any] | None = None,
         notification_adapter: Callable[[dict[str, Any]], Any] | None = None,
         notification_worker_launcher: Callable[..., Any] | None = None,
+        credential_fingerprint_provider: Callable[[Any], str] | None = None,
     ) -> None:
         self.state = state
         self.profile_resolver = profile_resolver
         self.auto_trade_runtime_factory = auto_trade_runtime_factory
         self.reconciliation_provider = reconciliation_provider
         self.usage_resolution_provider = usage_resolution_provider
+        self.manual_intent_builder = manual_intent_builder
         self.manual_intent_writer = manual_intent_writer
         self.notification_adapter = notification_adapter
         self.notification_worker_launcher = notification_worker_launcher
+        self.credential_fingerprint_provider = credential_fingerprint_provider
 
     def execute(
         self,
@@ -170,6 +196,9 @@ class AutoTradeFacade:
             if hasattr(candidate, "__enter__") and hasattr(candidate, "__exit__"):
                 operation_lock = candidate
         with operation_lock:
+            recover = getattr(self.state, "recover_interrupted_grants", None)
+            if callable(recover):
+                recover()
             result = handler(payload, confirm_live=confirm_live)
             self._schedule_accepted_summary_worker(command, payload, result)
         self._dispatch_post_commit_notifications()
@@ -224,6 +253,15 @@ class AutoTradeFacade:
         if profile is None:
             raise FacadeError("UNKNOWN_PROFILE", "saved profile was not found", "SELECT_SAVED_PROFILE")
         return profile
+
+    def _credential_fingerprint(self, profile: Any) -> str:
+        provider = self.credential_fingerprint_provider or _load_profile_credential_fingerprint
+        fingerprint = provider(profile)
+        if not isinstance(fingerprint, str) or not fingerprint.strip():
+            raise FacadeError(
+                "CREDENTIAL_BINDING_UNAVAILABLE", "The saved credential binding is unavailable.", "CHECK_PROFILE_AND_VAULT",
+            )
+        return fingerprint
 
     def _assert_strategy_profile(self, strategy_id: str, profile: Any) -> dict[str, str]:
         strategy = self.state.get_strategy(strategy_id=strategy_id)
@@ -292,7 +330,9 @@ class AutoTradeFacade:
         strategy_id = _required_text(payload["strategy_id"], "strategy_id")
         self._assert_strategy_profile(strategy_id, profile)
         scope = {key: payload[key] for key in SCOPE_FIELDS if key in payload}
-        result = self.state.ensure_authorization(strategy_id=strategy_id, scope=scope)
+        result = self.state.ensure_authorization(
+            strategy_id=strategy_id, scope=scope, credential_fingerprint=self._credential_fingerprint(profile),
+        )
         return {**result, "profile": profile.name}
 
     def _show_authorization_request(
@@ -380,12 +420,18 @@ class AutoTradeFacade:
         profile = self._profile(payload)
         strategy_id = _required_text(payload["strategy_id"], "strategy_id")
         self._assert_strategy_profile(strategy_id, profile)
-        result = self.state.grant_authorization(
-            strategy_id=strategy_id,
-            request_id=_required_text(payload["request_id"], "request_id"),
-            scope_signature=_required_text(payload["scope_signature"], "scope_signature"),
-            confirm_live=confirm_live,
-        )
+        try:
+            result = self.state.grant_authorization(
+                strategy_id=strategy_id,
+                request_id=_required_text(payload["request_id"], "request_id"),
+                scope_signature=_required_text(payload["scope_signature"], "scope_signature"),
+                confirm_live=confirm_live,
+                credential_fingerprint=self._credential_fingerprint(profile) if confirm_live is True else None,
+            )
+        except ValueError as exc:
+            if _value_error_code(exc) != "AUTHORIZATION_CREDENTIAL_REAUTHORIZATION_REQUIRED":
+                raise
+            raise _authorization_credential_changed() from exc
         return {**result, "profile": profile.name}
 
     def _revoke_authorization(self, payload: dict[str, Any], *, confirm_live: bool) -> dict[str, Any]:
@@ -463,6 +509,34 @@ class AutoTradeFacade:
         if not isinstance(orders, list):
             raise FacadeError("INVALID_REQUEST", "orders must be an array", "FIX_REQUEST")
 
+        if confirm_live is True:
+            try:
+                replay = _read_existing_auto_submission(
+                    state=self.state, strategy_id=strategy_id, authorization_id=authorization_id,
+                    idempotency_key=idempotency_key, operation_key=operation_key, orders=orders,
+                )
+            except StateConflictError as exc:
+                raise FacadeError(
+                    "STATE_CONFLICT", "prior automated-trading submission state is inconsistent", "INSPECT_EXISTING_USAGE",
+                ) from exc
+            except ValueError as exc:
+                raise FacadeError(
+                    "IDEMPOTENCY_CONFLICT", "idempotency key is already bound to a different request", "INSPECT_EXISTING_USAGE",
+                ) from exc
+            if replay is not None:
+                return _public_auto_result(
+                    replay, profile_name=profile.name, strategy_id=strategy_id, authorization_id=authorization_id,
+                )
+            try:
+                self.state.require_authorization_credential_binding(
+                    strategy_id=strategy_id, authorization_id=authorization_id,
+                    credential_fingerprint=self._credential_fingerprint(profile),
+                )
+            except ValueError as exc:
+                if _value_error_code(exc) != "AUTHORIZATION_CREDENTIAL_REAUTHORIZATION_REQUIRED":
+                    raise
+                raise _authorization_credential_changed() from exc
+
         runtime_factory = self.auto_trade_runtime_factory or _load_auto_trade_runtime_factory()
         try:
             runtime = runtime_factory(profile)
@@ -497,6 +571,9 @@ class AutoTradeFacade:
                     risk_evaluator=runtime.risk_evaluator,
                     facts_provider=runtime.facts_provider,
                     submitter=runtime.submitter,
+                    _atomic_mcp_submission=(
+                        self.auto_trade_runtime_factory is None or getattr(runtime, "_atomic_mcp_submission", False) is True
+                    ),
                     confirm_live=confirm_live,
                 )
             except Exception:
@@ -530,6 +607,8 @@ class AutoTradeFacade:
                 if isinstance(error, dict)
                 else "HARD_CHECK_FAILED"
             )
+            # This event records the guard's manual-fallback requirement. Intent persistence
+            # may still narrow the immediate next action to inspecting an existing confirmation.
             self.state.record_manual_fallback(
                 strategy_id=strategy_id,
                 authorization_id=authorization_id,
@@ -539,57 +618,74 @@ class AutoTradeFacade:
                 blocking_reasons=list(result.get("blocking_reasons") or []),
                 advisory_alerts=list(result.get("advisory_alerts") or []),
             )
-            intent = _build_manual_fallback_intent(
-                profile_name=profile.name,
-                strategy_id=strategy_id,
-                authorization_id=authorization_id,
-                idempotency_key=idempotency_key,
-                operation_key=operation_key,
-                orders=orders,
-                guard_result=result,
-            )
-            if intent is not None:
+            fallback = None
+            if error_code in _AUTHORIZATION_REFUSALS:
+                # A rejected automatic order is not a user's request to occupy the manual slot.
+                result = {**result, "authorization_hint": _AUTHORIZATION_HINT}
+            else:
+                builder = self.manual_intent_builder or _build_manual_fallback_intent
+                try:
+                    fallback = builder(
+                        profile_name=profile.name,
+                        strategy_id=strategy_id,
+                        authorization_id=authorization_id,
+                        idempotency_key=idempotency_key,
+                        operation_key=operation_key,
+                        orders=orders,
+                        guard_result=result,
+                    )
+                except _ManualPreviewSlotOccupied:
+                    result = {
+                        **result,
+                        "manual_preview_deferred": {"code": "intent_conflict", "message": "The manual preview slot is occupied."},
+                        "next_action": "INSPECT_PENDING_CONFIRMATION_THEN_PREVIEW_MANUALLY",
+                    }
+            if fallback is not None:
+                intent = fallback["intent"]
                 writer = self.manual_intent_writer or _save_manual_fallback_intent
                 writer(intent)
-                authorization_hint = (
-                    "如需取消二次确认功能，可申请自动交易授权。授权后，在指定交易类型、交易对、"
-                    "单笔金额和有效期范围内，下单无需逐笔确认。发送“申请自动交易授权”即可开始配置。"
-                )
-                is_authorization_miss = error_code in {
-                    "AUTHORIZATION_NOT_ACTIVE",
-                    "SCOPE_MISMATCH",
-                    "SINGLE_LIMIT_EXCEEDED",
-                    "TOTAL_LIMIT_EXCEEDED",
-                }
-                notice = (
-                    "本次订单超过自动交易授权范围，尚未下单。"
-                    if is_authorization_miss
-                    else "本次订单未进入自动交易执行，尚未下单。"
-                )
-                confirmation_lines = [
-                    notice,
-                    "",
-                    "请核对 order_preview 中的完整订单。",
-                    "",
-                    "确认后回复：确认，我直接下单。",
-                ]
-                if is_authorization_miss:
-                    confirmation_lines.extend(["", authorization_hint])
+                preview_fields = _manual_mutation_preview_fields(intent, language="zh")
+                order_preview = fallback["order_preview"]
+                confirmation_lines = ["本次订单未进入自动交易执行，尚未下单。", ""]
+                if intent["tool_name"] == "trade_place_batch_orders":
+                    bound_orders = preview_fields["mutation_preview"]["summary"].get("orders")
+                    if not bound_orders:
+                        raise FacadeError(
+                            "STATE_CONFLICT",
+                            "manual fallback has no bound batch orders to display",
+                            "INSPECT_PENDING_CONFIRMATION_THEN_PREVIEW_MANUALLY",
+                        )
+                    order_preview = {
+                        "operation_key": operation_key,
+                        "market": intent["market"],
+                        "kind": "BATCH",
+                        "order_count": len(bound_orders),
+                        "symbols": sorted({order["symbol"] for order in bound_orders}),
+                        "orders": bound_orders,
+                    }
+                    confirmation_lines.append("请逐笔核对下列已绑定订单及 mutation_preview 中的风险事实。")
+                    confirmation_lines.extend(_format_zh_bound_batch_orders(bound_orders))
+                else:
+                    confirmation_lines.append("请核对 order_preview 中的完整订单及 mutation_preview 中的风险事实。")
+                scope_notice = preview_fields.get("dynamic_scope_notice")
+                if scope_notice:
+                    confirmation_lines.append(scope_notice)
+                confirmation_lines.extend(["", "确认后回复：确认，我直接下单。"])
                 result = {
                     **result,
-                    "intent_id": intent["intent_id"],
-                    "expires_at": intent["expires_at"],
-                    "risk_signature": intent["risk_signature"],
-                    "order_preview": intent["order_preview"],
+                    **preview_fields,
+                    "order_preview": order_preview,
                     "user_confirmation": {
                         "language": "zh",
                         "reply_text": "确认",
                         "reply_instruction": "\n".join(confirmation_lines),
                     },
-                    "next_action": "CONFIRM_ORDER_MANUALLY",
+                    "next_action": (
+                        "CONFIRM_TP_SL_MANUALLY"
+                        if intent.get("tool_name") == "trade_place_tp_sl"
+                        else "CONFIRM_ORDER_MANUALLY"
+                    ),
                 }
-                if is_authorization_miss:
-                    result["authorization_hint"] = authorization_hint
         return _public_auto_result(
             result,
             profile_name=profile.name,
@@ -613,9 +709,22 @@ class AutoTradeFacade:
                 "order does not belong to the selected strategy",
                 "SELECT_MATCHING_STRATEGY",
             )
-        provider = self.reconciliation_provider or _load_reconciliation_provider()
         try:
-            facts = provider(current_order, profile)
+            if self.reconciliation_provider is not None:
+                facts = self.reconciliation_provider(current_order, profile)
+            else:
+                binding = self._reconciliation_binding(current_order)
+                facts = _load_reconciliation_provider()(current_order, profile, binding)
+        except FacadeError as exc:
+            if exc.code != "RECONCILIATION_ACCOUNT_UNVERIFIED":
+                raise
+            if current_order["usage_status"] != "ACCEPTED":
+                raise ValueError("ORDER_NOT_ACCEPTED") from exc
+            return _public_reconciliation_result(
+                {**current_order, "reconciliation_status": "UNAVAILABLE",
+                 "reconciliation_source": "WEEX_ORIGINAL_ACCOUNT_UNVERIFIED", "next_action": exc.next_action},
+                profile_name=profile.name,
+            )
         except Exception:
             facts = {
                 "reconciliation_status": "UNAVAILABLE",
@@ -635,7 +744,11 @@ class AutoTradeFacade:
             "fee_asset",
             "reconciliation_source",
         }
-        if not isinstance(facts, dict) or set(facts) != required_fact_fields:
+        if (
+            not isinstance(facts, dict)
+            or not required_fact_fields.issubset(facts)
+            or set(facts) - required_fact_fields - {"verified_zero_fill_cancellation"}
+        ):
             raise FacadeError(
                 "RECONCILIATION_FACTS_INVALID",
                 "official reconciliation facts are incomplete or invalid",
@@ -651,7 +764,10 @@ class AutoTradeFacade:
             fee_asset=facts["fee_asset"],
             reconciliation_source=facts["reconciliation_source"],
         )
-        return _public_reconciliation_result(result, profile_name=profile.name)
+        public = _public_reconciliation_result(result, profile_name=profile.name)
+        if facts.get("verified_zero_fill_cancellation") is True:
+            public["reconciliation_summary"] = "已撤销、零成交、费用不适用"
+        return public
 
     def _resolve_auto_usage(self, payload: dict[str, Any], *, confirm_live: bool) -> dict[str, Any]:
         required, optional = COMMAND_SCHEMAS["resolve-auto-usage"]
@@ -680,9 +796,12 @@ class AutoTradeFacade:
                 "usage does not belong to the selected strategy",
                 "SELECT_MATCHING_STRATEGY",
             )
-        provider = self.usage_resolution_provider or _load_usage_resolution_provider()
         try:
-            facts = provider(current_order, profile)
+            if self.usage_resolution_provider is not None:
+                facts = self.usage_resolution_provider(current_order, profile)
+            else:
+                binding = self._reconciliation_binding(current_order)
+                facts = _load_usage_resolution_provider()(current_order, profile, binding)
             verified_evidence = build_verified_usage_evidence(facts)
         except Exception as exc:
             if isinstance(exc, FacadeError):
@@ -709,6 +828,11 @@ class AutoTradeFacade:
             )
         except (ValueError, StateConflictError) as exc:
             code = _value_error_code(exc) if isinstance(exc, ValueError) else "STATE_CONFLICT"
+            if code == "AUTHORIZATION_CREDENTIAL_REAUTHORIZATION_REQUIRED":
+                raise FacadeError(
+                    code, "Order absence does not prove a legacy submission was never sent.",
+                    "INSPECT_ORIGINAL_ACCOUNT_MANUALLY",
+                ) from exc
             raise FacadeError(code, str(exc), "INSPECT_OFFICIAL_QUERY") from exc
         return {
             **_public_usage_amounts(result),
@@ -716,6 +840,12 @@ class AutoTradeFacade:
             "strategy_id": _mask_identifier(result["strategy_id"]),
             "authorization_id": _mask_identifier(result["authorization_id"]),
         }
+
+    def _reconciliation_binding(self, order: dict[str, Any]) -> dict[str, str]:
+        binding = self.state.get_order_reconciliation_binding(usage_id=order["usage_id"])
+        if binding is None:
+            raise _reconciliation_account_unverified()
+        return binding
 
     def _enable_auto_trading_after_restore(
         self,
@@ -754,6 +884,30 @@ class AutoTradeFacade:
         return {**result, "profile": profile.name}
 
 
+def _authorization_credential_changed() -> FacadeError:
+    return FacadeError(
+        "AUTHORIZATION_CREDENTIAL_REAUTHORIZATION_REQUIRED",
+        "The saved credentials changed or the old authorization has no credential binding.",
+        "REQUEST_NEW_AUTHORIZATION",
+    )
+
+
+def _load_profile_credential_fingerprint(profile: Any) -> str:
+    from weex_mcp_gateway import DEFAULT_FUTURES_BASE_URL, DEFAULT_SPOT_BASE_URL, LocalMcpGateway, McpGatewayError
+
+    try:
+        gateway = LocalMcpGateway(
+            profile_id=profile.profile_id,
+            effective_spot_base_url=DEFAULT_SPOT_BASE_URL,
+            effective_futures_base_url=DEFAULT_FUTURES_BASE_URL,
+            trade_enabled=False,
+            timeout_seconds=15.0,
+        )
+        return gateway.current_credential_fingerprint()
+    except McpGatewayError as exc:
+        raise FacadeError(exc.code.upper(), exc.message, "CHECK_MCP_RUNTIME_AND_VAULT") from None
+
+
 def _load_profile_resolver() -> Callable[[str], Any]:
     try:
         from weex_profile_store import resolve_profile
@@ -778,7 +932,28 @@ def _load_auto_trade_runtime_factory() -> Callable[[Any], Any]:
     return lambda profile: OfficialAutoTradeRuntime(profile_name=profile.name)
 
 
-def _load_reconciliation_provider() -> Callable[[dict[str, Any], Any], dict[str, Any]]:
+def _reconciliation_account_unverified() -> FacadeError:
+    return FacadeError(
+        "RECONCILIATION_ACCOUNT_UNVERIFIED", "The order's original saved-account binding could not be verified.",
+        "INSPECT_ORIGINAL_ACCOUNT_MANUALLY",
+    )
+
+
+def _bound_reconciliation_provider(query: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    from weex_auto_trade_runtime import OfficialReadRequestFailed
+
+    def provider(order: dict[str, Any], profile: Any, binding: dict[str, str]) -> dict[str, Any]:
+        try:
+            return query(order=order, profile_name=profile.name, reconciliation_binding=binding)
+        except OfficialReadRequestFailed as exc:
+            if exc.error_code == "reconciliation_binding_mismatch":
+                raise _reconciliation_account_unverified() from exc
+            raise
+
+    return provider
+
+
+def _load_reconciliation_provider() -> Callable[..., dict[str, Any]]:
     try:
         from weex_auto_trade_runtime import query_official_order_facts
     except (ImportError, ModuleNotFoundError) as exc:
@@ -787,13 +962,10 @@ def _load_reconciliation_provider() -> Callable[[dict[str, Any], Any], dict[str,
             "official order reconciliation runtime is unavailable",
             "RUN_RUNTIME_SETUP",
         ) from exc
-    return lambda order, profile: query_official_order_facts(
-        order=order,
-        profile_name=profile.name,
-    )
+    return _bound_reconciliation_provider(query_official_order_facts)
 
 
-def _load_usage_resolution_provider() -> Callable[[dict[str, Any], Any], dict[str, Any]]:
+def _load_usage_resolution_provider() -> Callable[..., dict[str, Any]]:
     try:
         from weex_auto_trade_runtime import query_official_usage_resolution
     except (ImportError, ModuleNotFoundError) as exc:
@@ -802,10 +974,7 @@ def _load_usage_resolution_provider() -> Callable[[dict[str, Any], Any], dict[st
             "official order resolution runtime is unavailable",
             "RUN_RUNTIME_SETUP",
         ) from exc
-    return lambda order, profile: query_official_usage_resolution(
-        order=order,
-        profile_name=profile.name,
-    )
+    return _bound_reconciliation_provider(query_official_usage_resolution)
 
 
 def _build_manual_fallback_intent(
@@ -818,7 +987,43 @@ def _build_manual_fallback_intent(
     orders: list[dict[str, Any]],
     guard_result: dict[str, Any],
 ) -> dict[str, Any] | None:
-    from weex_order_intent_state import build_intent
+    from weex_auto_trade_runtime import OfficialApiBoundary, _submission_request
+    from weex_order_intent_state import (
+        IntentStateError,
+        ensure_manual_intent_slot_available,
+        load_manual_intent,
+    )
+
+    def fail_if_preview_may_have_persisted(cause: BaseException | None = None) -> None:
+        try:
+            ensure_manual_intent_slot_available(
+                now_ms=int(time.time() * 1000)
+            )
+            return
+        except IntentStateError as state_error:
+            if state_error.code != "intent_conflict":
+                raise FacadeError(
+                    "STATE_CONFLICT",
+                    "manual fallback state could not be checked after preview failure",
+                    "DISABLE_AUTO_TRADE_AND_INSPECT_STATE",
+                ) from state_error
+        try:
+            current = load_manual_intent(now_ms=int(time.time() * 1000))
+        except Exception as exc:
+            raise FacadeError(
+                "STATE_CONFLICT",
+                "manual fallback state could not be checked after preview failure",
+                "DISABLE_AUTO_TRADE_AND_INSPECT_STATE",
+            ) from exc
+        intent_id = current.get("intent_id") if isinstance(current, dict) else None
+        error = FacadeError(
+            "STATE_CONFLICT",
+            f"manual fallback intent {intent_id!s} may have been prepared before the failure",
+            "INSPECT_PENDING_CONFIRMATION_THEN_PREVIEW_MANUALLY",
+        )
+        if cause is None:
+            raise error
+        raise error from cause
 
     operation = resolve_official_auto_trade_operation(operation_key)
     if operation is None or not orders or any(not isinstance(item, dict) for item in orders):
@@ -835,10 +1040,19 @@ def _build_manual_fallback_intent(
         return None
     if any(_validate_official_order_semantics(operation, order) for order in orders):
         return None
-    market = str(operation["module"]).lower()
-    preview = {
+    try:
+        ensure_manual_intent_slot_available(now_ms=int(time.time() * 1000))
+    except IntentStateError as exc:
+        if exc.code == "intent_conflict":
+            raise _ManualPreviewSlotOccupied() from exc
+        raise FacadeError(
+            "STATE_CONFLICT",
+            "manual fallback state could not be checked before preview",
+            "DISABLE_AUTO_TRADE_AND_INSPECT_STATE",
+        ) from exc
+    display_preview = {
         "operation_key": operation_key,
-        "market": market,
+        "market": str(operation["module"]).lower(),
         "kind": operation["kind"],
         "order_count": len(orders),
         "symbols": sorted(
@@ -850,36 +1064,99 @@ def _build_manual_fallback_intent(
         ),
         "orders": [dict(item) for item in orders],
     }
-    analysis_output = {
-        "alerts": list(guard_result.get("advisory_alerts") or []),
-        "blocking_reasons": list(guard_result.get("blocking_reasons") or []),
+    del strategy_id, authorization_id, idempotency_key, guard_result
+    prepared_legs = [{"order": dict(order)} for order in orders]
+    try:
+        module, body = _submission_request(operation_key, prepared_legs)
+        boundary = OfficialApiBoundary(profile_name=profile_name)
+        api_module, client = boundary._client(module, private=True)
+        endpoint = api_module.ENDPOINTS.get(operation_key)
+        if endpoint is None:
+            return None
+    except (Exception, SystemExit):
+        return None
+    try:
+        preview_result = client.preview_trade_endpoint(
+            endpoint=endpoint,
+            query={},
+            body=body,
+        )
+    except (Exception, SystemExit) as exc:
+        fail_if_preview_may_have_persisted(exc)
+        return None
+    preview_error = preview_result.get("error")
+    outcome = preview_result.get("outcome")
+    if (
+        preview_result.get("ok") is False
+        and isinstance(preview_error, dict) and preview_error.get("code") == "intent_conflict"
+        and preview_result.get("trade_status") == "NOT_SENT"
+        and preview_result.get("review_required") is False
+        and isinstance(outcome, dict) and outcome.get("class") == "invocation_rejected"
+        and outcome.get("write_attempted") is False and outcome.get("grant_disposition") == "unchanged"
+    ):
+        raise _ManualPreviewSlotOccupied()
+    preview_reference = preview_result.get("preview")
+    if (
+        preview_result.get("ok") is not True
+        or not isinstance(preview_reference, dict)
+    ):
+        fail_if_preview_may_have_persisted()
+        return None
+    intent_id = preview_reference.get("intent_id")
+    try:
+        intent = load_manual_intent(now_ms=int(time.time() * 1000))
+    except Exception as exc:
+        raise FacadeError(
+            "STATE_CONFLICT",
+            f"manual fallback intent {intent_id!s} was prepared but could not be reloaded",
+            "INSPECT_PENDING_CONFIRMATION_THEN_PREVIEW_MANUALLY",
+        ) from exc
+    if (
+        not isinstance(intent, dict)
+        or intent.get("intent_id") != intent_id
+        or intent.get("legacy") is not None
+    ):
+        raise FacadeError(
+            "STATE_CONFLICT",
+            f"manual fallback intent {intent_id!s} does not match durable state",
+            "INSPECT_PENDING_CONFIRMATION_THEN_PREVIEW_MANUALLY",
+        )
+    return {
+        "intent": intent,
+        "order_preview": display_preview,
     }
-    intent = build_intent(
-        profile_name=profile_name,
-        market=market,
-        trading_mode="live",
-        order_preview=preview,
-        raw_order=dict(orders[0]),
-        analysis_output=analysis_output,
-        now_ms=int(time.time() * 1000),
-    )
-    intent.update(
-        {
-            "strategy_id": strategy_id,
-            "authorization_id": authorization_id,
-            "idempotency_key": idempotency_key,
-            "operation_key": operation_key,
-            "auto_fallback_operation_key": operation_key,
-            "auto_fallback_orders": [dict(item) for item in orders],
-        }
-    )
-    return intent
 
 
 def _save_manual_fallback_intent(intent: dict[str, Any]) -> None:
-    from weex_order_intent_state import save_intent
+    from weex_order_intent_state import IntentStateError, load_manual_intent
 
-    save_intent(intent)
+    try:
+        current = load_manual_intent(now_ms=int(time.time() * 1000))
+        if (
+            not isinstance(current, dict)
+            or current.get("intent_version") != 2
+            or current.get("state") != "UNCLAIMED"
+            or current.get("legacy") is not None
+            or current.get("intent_id") != intent.get("intent_id")
+            or current.get("prepared_artifact_digest")
+            != intent.get("prepared_artifact_digest")
+        ):
+            raise IntentStateError(
+                "intent_changed",
+                "Manual fallback intent changed before publication.",
+            )
+    except IntentStateError as exc:
+        if exc.code in {"confirmation_started", "intent_changed", "intent_conflict"}:
+            message = "an existing pending order confirmation must be inspected before creating another"
+            next_action = "INSPECT_PENDING_CONFIRMATION_THEN_PREVIEW_MANUALLY"
+        else:
+            message = "pending order confirmation state is unavailable"
+            next_action = "DISABLE_AUTO_TRADE_AND_INSPECT_STATE"
+        raise FacadeError(
+            "STATE_CONFLICT",
+            message,
+            next_action,
+        ) from exc
 
 
 def _public_auto_result(
@@ -1123,9 +1400,10 @@ def build_parser() -> argparse.ArgumentParser:
             "event-list",
             "snapshot-state",
             "restore-state",
+            *_STATE_MIGRATION_COMMANDS,
         ),
     )
-    parser.add_argument("--input", default="-", help="JSON request path, @path, or - for stdin")
+    parser.add_argument("--input", help="JSON request path, @path, or - for stdin (default for profile commands); omit for state migration commands")
     parser.add_argument(
         "--confirm-live",
         action="store_true",
@@ -1135,56 +1413,93 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_profile_command(args: argparse.Namespace) -> dict[str, Any]:
+    payload = _load_input(args.input if args.input is not None else "-")
+    _reject_raw_credentials(payload)
+    _validate_command_payload(args.command, payload)
+    profile_resolver = _load_profile_resolver()
+    try:
+        resolved_profile = profile_resolver(_required_text(payload.get("profile"), "profile"))
+    except FacadeError:
+        raise
+    except Exception as exc:
+        raise FacadeError(
+            "UNKNOWN_PROFILE",
+            "saved profile was not found",
+            "SELECT_SAVED_PROFILE",
+        ) from exc
+    if resolved_profile is None:
+        raise FacadeError(
+            "UNKNOWN_PROFILE",
+            "saved profile was not found",
+            "SELECT_SAVED_PROFILE",
+        )
+    state = AutoTradeState(state_db_path())
+    notification_adapter = None
+    notification_worker_launcher = None
+    if os.getenv("WEEX_AUTO_TRADE_NOTIFICATION_MODE", "system") == "system":
+        try:
+            from weex_auto_trade_notify import (
+                SystemNotificationAdapter,
+                launch_notification_worker,
+            )
+
+            notification_adapter = SystemNotificationAdapter()
+            notification_worker_launcher = launch_notification_worker
+        except Exception:
+            notification_adapter = None
+            notification_worker_launcher = None
+    facade = AutoTradeFacade(
+        state,
+        profile_resolver=profile_resolver,
+        notification_adapter=notification_adapter,
+        notification_worker_launcher=notification_worker_launcher,
+    )
+    # Input validation and credential rejection have completed before any state file action.
+    state.initialize()
+    return facade.execute(args.command, payload, confirm_live=args.confirm_live)
+
+
+def _run_migration_command(args: argparse.Namespace) -> dict[str, Any]:
+    if args.input is not None or args.confirm_live:
+        raise FacadeError(
+            "INVALID_REQUEST",
+            "State migration commands do not accept --input or --confirm-live.",
+            "FIX_REQUEST",
+        )
+    state = AutoTradeState(state_db_path())
+    if args.command == "migration-status":
+        return state.migration_status()
+    return state.migrate_state()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        payload = _load_input(args.input)
-        _reject_raw_credentials(payload)
-        _validate_command_payload(args.command, payload)
-        profile_resolver = _load_profile_resolver()
-        try:
-            resolved_profile = profile_resolver(_required_text(payload.get("profile"), "profile"))
-        except FacadeError:
-            raise
-        except Exception as exc:
-            raise FacadeError(
-                "UNKNOWN_PROFILE",
-                "saved profile was not found",
-                "SELECT_SAVED_PROFILE",
-            ) from exc
-        if resolved_profile is None:
-            raise FacadeError(
-                "UNKNOWN_PROFILE",
-                "saved profile was not found",
-                "SELECT_SAVED_PROFILE",
-            )
-        state = AutoTradeState(state_db_path())
-        notification_adapter = None
-        notification_worker_launcher = None
-        if os.getenv("WEEX_AUTO_TRADE_NOTIFICATION_MODE", "system") == "system":
-            try:
-                from weex_auto_trade_notify import (
-                    SystemNotificationAdapter,
-                    launch_notification_worker,
-                )
-
-                notification_adapter = SystemNotificationAdapter()
-                notification_worker_launcher = launch_notification_worker
-            except Exception:
-                notification_adapter = None
-                notification_worker_launcher = None
-        facade = AutoTradeFacade(
-            state,
-            profile_resolver=profile_resolver,
-            notification_adapter=notification_adapter,
-            notification_worker_launcher=notification_worker_launcher,
+        response = (
+            _run_migration_command(args)
+            if args.command in _STATE_MIGRATION_COMMANDS
+            else _run_profile_command(args)
         )
-        # Input validation and credential rejection have completed before any state file action.
-        state.initialize()
-        response = facade.execute(args.command, payload, confirm_live=args.confirm_live)
         exit_code = 0
     except FacadeError as exc:
         response = _error_payload(exc.code, str(exc), exc.next_action)
+        exit_code = 2
+    except StateMigrationRequiredError:
+        response = _error_payload(
+            "MIGRATION_REQUIRED",
+            "Automated-trading state requires an explicit migration.",
+            "RUN_MIGRATE_STATE",
+        )
+        exit_code = 2
+    except StateRestoreAccountBindingError as exc:
+        response = {
+            **_error_payload(exc.code, str(exc), "CHOOSE_RECOVERABLE_SNAPSHOT"),
+            "snapshot_id": exc.snapshot_id,
+            "database_schema_version": exc.database_schema_version,
+            "unbound_usage_count": exc.unbound_usage_count,
+            "kill_switch_enabled": True,
+        }
         exit_code = 2
     except StateConflictError:
         response = _error_payload(

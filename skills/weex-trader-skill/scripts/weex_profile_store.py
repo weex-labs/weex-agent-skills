@@ -36,7 +36,12 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None
 
-from weex_url_policy import BaseUrlPolicyError, validate_weex_base_url
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover
+    msvcrt = None
+
+from weex_url_policy import BaseUrlPolicyError, validate_futures_demo_base_url, validate_weex_base_url
 
 
 SERVICE_NAME = "weex-trader-skill"
@@ -51,7 +56,15 @@ VAULT_AGENT_HOST = "127.0.0.1"
 VAULT_AGENT_VERSION = 1
 VAULT_AGENT_START_TIMEOUT_SECONDS = 5.0
 VAULT_AGENT_CONNECT_TIMEOUT_SECONDS = 1.5
+VAULT_AGENT_MAX_MESSAGE_BYTES = 4096
 SECURE_FIELDS = ("api_key", "api_secret", "api_passphrase")
+APPLICATION_SECRETS_FIELD = "application_secrets"
+LOCAL_MCP_APPROVAL_KEY_FIELD = "local_mcp_approval_key"
+LOCAL_MCP_APPROVAL_KEY_MIN_BYTES = 32
+LOCAL_MCP_APPROVAL_KEY_RANDOM_BYTES = 48
+LOCAL_MCP_BINDING_KEY_FIELD = "local_mcp_binding_key"
+LOCAL_MCP_BINDING_KEY_MIN_BYTES = 32
+LOCAL_MCP_BINDING_KEY_RANDOM_BYTES = 48
 FIELD_LABELS = {
     "api_key": "API Key",
     "api_secret": "Secret Key",
@@ -89,9 +102,10 @@ class ProfileMetadata:
     contract_base_url: str = ""
     spot_base_url: str = ""
     api_key_hint: str = ""
+    demo_base_url: str | None = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        metadata = {
             "id": self.profile_id,
             "name": self.name,
             "description": self.description,
@@ -99,6 +113,9 @@ class ProfileMetadata:
             "spot_base_url": self.spot_base_url,
             "api_key_hint": self.api_key_hint,
         }
+        if self.demo_base_url is not None:
+            metadata["demo_base_url"] = self.demo_base_url
+        return metadata
 
 
 @dataclass
@@ -236,6 +253,7 @@ def _empty_vault_payload() -> Dict[str, Any]:
     return {
         "version": VAULT_VERSION,
         "profiles": {},
+        APPLICATION_SECRETS_FIELD: {},
     }
 
 
@@ -283,14 +301,29 @@ def _save_vault_file(obj: Dict[str, Any]) -> None:
 @contextmanager
 def _file_lock(lock_path: Path) -> Any:
     _ensure_private_dir(lock_path.parent)
-    with open(lock_path, "a+", encoding="utf-8") as handle:
+    with open(lock_path, "a+b") as handle:
         if fcntl is not None:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            lock_backend = "fcntl"
+        elif msvcrt is not None:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+                os.fsync(handle.fileno())
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            lock_backend = "msvcrt"
+        else:
+            raise ProfileError("Secure storage file locking is unavailable on this platform.")
         try:
             yield
         finally:
-            if fcntl is not None:
+            if lock_backend == "fcntl":
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            else:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 @contextmanager
@@ -419,6 +452,25 @@ def _read_vault_session_descriptor() -> Optional[Dict[str, Any]]:
         return None
 
 
+def _read_vault_agent_message(conn: socket.socket) -> bytes:
+    # A message ends when its sender closes the write side, regardless of newlines in the JSON.
+    deadline = time.monotonic() + VAULT_AGENT_CONNECT_TIMEOUT_SECONDS
+    payload = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Vault session message read timed out.")
+        conn.settimeout(remaining)
+        chunk = conn.recv(min(4096, VAULT_AGENT_MAX_MESSAGE_BYTES + 1 - len(payload)))
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Vault session message read timed out.")
+        if not chunk:
+            return bytes(payload)
+        payload.extend(chunk)
+        if len(payload) > VAULT_AGENT_MAX_MESSAGE_BYTES:
+            raise ValueError("Vault session message exceeds the byte limit.")
+
+
 def _request_vault_session(
     action: str,
     *,
@@ -440,19 +492,14 @@ def _request_vault_session(
             }
             sock.sendall((json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"))
             sock.shutdown(socket.SHUT_WR)
-            chunks: List[bytes] = []
-            while True:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-    except OSError:
+            response = _read_vault_agent_message(sock)
+    except (OSError, ValueError):
         if cleanup_on_failure:
             _remove_vault_session_descriptor()
         return None
 
     try:
-        payload = json.loads(b"".join(chunks).decode("utf-8"))
+        payload = json.loads(response.decode("utf-8"))
     except Exception:
         if cleanup_on_failure:
             _remove_vault_session_descriptor()
@@ -737,16 +784,157 @@ def _load_vault_profiles() -> Dict[str, Dict[str, str]]:
     return normalized
 
 
+def _load_unlocked_vault_payload() -> tuple[Dict[str, Any], bytes, Dict[str, Any], bytes]:
+    key = _resolve_vault_key()
+    config = _require_vault_config()
+    raw_vault = _load_vault_file()
+    salt = b64decode(raw_vault["kdf"]["salt"])
+    payload = _decrypt_vault_payload(raw_vault, key)
+    return payload, key, config, salt
+
+
+def _application_secrets(payload: Dict[str, Any], *, create: bool) -> Optional[Dict[str, Any]]:
+    if APPLICATION_SECRETS_FIELD not in payload:
+        if not create:
+            return None
+        payload[APPLICATION_SECRETS_FIELD] = {}
+    value = payload[APPLICATION_SECRETS_FIELD]
+    if not isinstance(value, dict):
+        raise ProfileError("Invalid vault application secrets map")
+    return value
+
+
+def _validated_local_mcp_approval_key(value: Any) -> str:
+    if not isinstance(value, str) or len(value.encode("utf-8")) < LOCAL_MCP_APPROVAL_KEY_MIN_BYTES:
+        raise ProfileError("Invalid local MCP approval key in application vault")
+    return value
+
+
+def _new_local_mcp_approval_key() -> str:
+    return secrets.token_urlsafe(LOCAL_MCP_APPROVAL_KEY_RANDOM_BYTES)
+
+
+def get_or_create_local_mcp_approval_key() -> str:
+    with _vault_lock():
+        payload, key, config, salt = _load_unlocked_vault_payload()
+        application_secrets = _application_secrets(payload, create=True)
+        assert application_secrets is not None
+        if LOCAL_MCP_APPROVAL_KEY_FIELD in application_secrets:
+            return _validated_local_mcp_approval_key(
+                application_secrets[LOCAL_MCP_APPROVAL_KEY_FIELD]
+            )
+        approval_key = _new_local_mcp_approval_key()
+        application_secrets[LOCAL_MCP_APPROVAL_KEY_FIELD] = approval_key
+        _save_vault_file(_encrypt_vault_payload(payload, key, config, salt))
+        return approval_key
+
+
+def rotate_local_mcp_approval_key() -> str:
+    with _vault_lock():
+        payload, key, config, salt = _load_unlocked_vault_payload()
+        application_secrets = _application_secrets(payload, create=True)
+        assert application_secrets is not None
+        if LOCAL_MCP_APPROVAL_KEY_FIELD in application_secrets:
+            _validated_local_mcp_approval_key(
+                application_secrets[LOCAL_MCP_APPROVAL_KEY_FIELD]
+            )
+        approval_key = _new_local_mcp_approval_key()
+        application_secrets[LOCAL_MCP_APPROVAL_KEY_FIELD] = approval_key
+        _save_vault_file(_encrypt_vault_payload(payload, key, config, salt))
+        return approval_key
+
+
+def local_mcp_approval_key_status() -> Dict[str, Any]:
+    with _vault_lock():
+        payload, _, _, _ = _load_unlocked_vault_payload()
+        application_secrets = _application_secrets(payload, create=False)
+        if application_secrets is None or LOCAL_MCP_APPROVAL_KEY_FIELD not in application_secrets:
+            return {
+                "present": False,
+                "valid": False,
+                "length": 0,
+                "fp_sha256": None,
+            }
+        approval_key = _validated_local_mcp_approval_key(
+            application_secrets[LOCAL_MCP_APPROVAL_KEY_FIELD]
+        )
+        encoded = approval_key.encode("utf-8")
+        return {
+            "present": True,
+            "valid": True,
+            "length": len(encoded),
+            "fp_sha256": sha256(encoded).hexdigest()[:16],
+        }
+
+
+def _validated_local_mcp_binding_key(value: Any) -> str:
+    if not isinstance(value, str) or len(value.encode("utf-8")) < LOCAL_MCP_BINDING_KEY_MIN_BYTES:
+        raise ProfileError("Invalid local MCP binding key in application vault")
+    return value
+
+
+def _new_local_mcp_binding_key() -> str:
+    return secrets.token_urlsafe(LOCAL_MCP_BINDING_KEY_RANDOM_BYTES)
+
+
+def get_or_create_local_mcp_binding_key() -> str:
+    with _vault_lock():
+        payload, key, config, salt = _load_unlocked_vault_payload()
+        application_secrets = _application_secrets(payload, create=True)
+        assert application_secrets is not None
+        if LOCAL_MCP_BINDING_KEY_FIELD in application_secrets:
+            return _validated_local_mcp_binding_key(
+                application_secrets[LOCAL_MCP_BINDING_KEY_FIELD]
+            )
+        binding_key = _new_local_mcp_binding_key()
+        application_secrets[LOCAL_MCP_BINDING_KEY_FIELD] = binding_key
+        _save_vault_file(_encrypt_vault_payload(payload, key, config, salt))
+        return binding_key
+
+
+def rotate_local_mcp_binding_key() -> str:
+    with _vault_lock():
+        payload, key, config, salt = _load_unlocked_vault_payload()
+        application_secrets = _application_secrets(payload, create=True)
+        assert application_secrets is not None
+        if LOCAL_MCP_BINDING_KEY_FIELD in application_secrets:
+            _validated_local_mcp_binding_key(
+                application_secrets[LOCAL_MCP_BINDING_KEY_FIELD]
+            )
+        binding_key = _new_local_mcp_binding_key()
+        application_secrets[LOCAL_MCP_BINDING_KEY_FIELD] = binding_key
+        _save_vault_file(_encrypt_vault_payload(payload, key, config, salt))
+        return binding_key
+
+
+def local_mcp_binding_key_status() -> Dict[str, Any]:
+    with _vault_lock():
+        payload, _, _, _ = _load_unlocked_vault_payload()
+        application_secrets = _application_secrets(payload, create=False)
+        if application_secrets is None or LOCAL_MCP_BINDING_KEY_FIELD not in application_secrets:
+            return {
+                "present": False,
+                "valid": False,
+                "length": 0,
+                "fp_sha256": None,
+            }
+        binding_key = _validated_local_mcp_binding_key(
+            application_secrets[LOCAL_MCP_BINDING_KEY_FIELD]
+        )
+        encoded = binding_key.encode("utf-8")
+        return {
+            "present": True,
+            "valid": True,
+            "length": len(encoded),
+            "fp_sha256": sha256(encoded).hexdigest()[:16],
+        }
+
+
 def _save_vault_profiles(profiles: Dict[str, Dict[str, str]]) -> None:
     with _vault_lock():
-        key = _resolve_vault_key()
-        config = _require_vault_config()
-        raw_vault = _load_vault_file()
-        salt = b64decode(raw_vault["kdf"]["salt"])
-        payload = {
-            "version": VAULT_VERSION,
-            "profiles": profiles,
-        }
+        payload, key, config, salt = _load_unlocked_vault_payload()
+        payload.setdefault("version", VAULT_VERSION)
+        payload["profiles"] = profiles
         _save_vault_file(_encrypt_vault_payload(payload, key, config, salt))
 
 
@@ -811,7 +999,19 @@ def _clean_optional_base_url(value: Optional[str], field_name: str) -> str:
     if not cleaned:
         return ""
     try:
-        return validate_weex_base_url(cleaned, label=field_name)
+        return validate_weex_base_url(cleaned, label=field_name, require_origin_only=True)
+    except BaseUrlPolicyError as exc:
+        raise ProfileError(str(exc)) from exc
+
+
+def _clean_optional_demo_base_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = _clean_text(value)
+    if not cleaned:
+        return ""
+    try:
+        return validate_futures_demo_base_url(cleaned, label="demo_base_url")
     except BaseUrlPolicyError as exc:
         raise ProfileError(str(exc)) from exc
 
@@ -825,6 +1025,7 @@ def _profile_from_raw(name: str, raw: Any) -> ProfileMetadata:
         raise ProfileError(f"Invalid profile id for '{name}'")
     if not profile_name:
         raise ProfileError(f"Invalid profile name for '{name}'")
+    demo_base_url = raw.get("demo_base_url")
     return ProfileMetadata(
         profile_id=profile_id,
         name=profile_name,
@@ -832,6 +1033,7 @@ def _profile_from_raw(name: str, raw: Any) -> ProfileMetadata:
         contract_base_url=_clean_text(raw.get("contract_base_url")),
         spot_base_url=_clean_text(raw.get("spot_base_url")),
         api_key_hint=_clean_text(raw.get("api_key_hint")),
+        demo_base_url=None if demo_base_url is None else _clean_text(demo_base_url),
     )
 
 
@@ -984,10 +1186,15 @@ def make_api_key_hint(api_key: str) -> str:
 
 
 def save_profile_metadata(profile: ProfileMetadata, set_default: Optional[bool] = None) -> None:
+    metadata = profile.to_dict()
+    for field in ("contract_base_url", "spot_base_url"):
+        metadata[field] = _clean_optional_base_url(metadata[field], field)
+    if "demo_base_url" in metadata:
+        metadata["demo_base_url"] = _clean_optional_demo_base_url(metadata["demo_base_url"])
     with _metadata_lock():
         store = load_metadata_store()
         store["version"] = 2
-        store["profiles"][profile.profile_id] = profile.to_dict()
+        store["profiles"][profile.profile_id] = metadata
         if set_default is True:
             store["default_profile_id"] = profile.profile_id
         _save_metadata_store(store)
@@ -1037,6 +1244,7 @@ def upsert_profile(
     api_passphrase: Optional[str] = None,
     profile_id: Optional[str] = None,
     set_default: Optional[bool] = None,
+    demo_base_url: str | None = None,
 ) -> ProfileMetadata:
     key = _clean_text(name)
     if not key:
@@ -1054,15 +1262,16 @@ def upsert_profile(
     if duplicate is not None and (existing is None or duplicate.profile_id != existing.profile_id):
         raise ProfileError(f"profile name '{key}' already exists")
 
-    effective_contract_base_url = (
-        _clean_optional_base_url(contract_base_url, "contract_base_url")
-        if contract_base_url is not None
-        else (existing.contract_base_url if existing else "")
+    effective_contract_base_url = _clean_optional_base_url(
+        contract_base_url if contract_base_url is not None else (existing.contract_base_url if existing else ""),
+        "contract_base_url",
     )
-    effective_spot_base_url = (
-        _clean_optional_base_url(spot_base_url, "spot_base_url")
-        if spot_base_url is not None
-        else (existing.spot_base_url if existing else "")
+    effective_spot_base_url = _clean_optional_base_url(
+        spot_base_url if spot_base_url is not None else (existing.spot_base_url if existing else ""),
+        "spot_base_url",
+    )
+    effective_demo_base_url = _clean_optional_demo_base_url(
+        demo_base_url if demo_base_url is not None else (existing.demo_base_url if existing else None),
     )
 
     secret_values = [api_key, api_secret, api_passphrase]
@@ -1106,6 +1315,7 @@ def upsert_profile(
         contract_base_url=effective_contract_base_url,
         spot_base_url=effective_spot_base_url,
         api_key_hint=api_key_hint,
+        demo_base_url=effective_demo_base_url,
     )
     save_profile_metadata(profile, set_default=set_default)
     return profile

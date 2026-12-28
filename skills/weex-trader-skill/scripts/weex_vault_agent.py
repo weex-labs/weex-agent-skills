@@ -36,19 +36,14 @@ def _read_bootstrap_key() -> str:
 
 
 def _read_request(conn: socket.socket) -> Dict[str, Any]:
-    chunks: list[bytes] = []
-    while True:
-        chunk = conn.recv(4096)
-        if not chunk:
-            break
-        chunks.append(chunk)
-    payload = json.loads(b"".join(chunks).decode("utf-8"))
+    payload = json.loads(store._read_vault_agent_message(conn).decode("utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("request payload must be an object")
     return payload
 
 
 def _write_response(conn: socket.socket, payload: Dict[str, Any]) -> None:
+    conn.settimeout(store.VAULT_AGENT_CONNECT_TIMEOUT_SECONDS)
     conn.sendall(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
 
@@ -85,9 +80,14 @@ def main(argv: list[str] | None = None) -> int:
             except OSError:
                 break
 
-            with conn:
-                try:
-                    request = _read_request(conn)
+            shutdown = False
+            try:
+                with conn:
+                    try:
+                        request = _read_request(conn)
+                    except (ValueError, RecursionError) as exc:
+                        _write_response(conn, {"ok": False, "error": str(exc)})
+                        continue
                     if request.get("token") != token:
                         _write_response(conn, {"ok": False, "error": "invalid token"})
                         continue
@@ -100,11 +100,14 @@ def main(argv: list[str] | None = None) -> int:
                         _write_response(conn, {"ok": True, "key": key_b64})
                         continue
                     if action == "shutdown":
+                        shutdown = True
                         _write_response(conn, {"ok": True})
-                        return 0
-                    _write_response(conn, {"ok": False, "error": "unsupported action"})
-                except Exception as exc:  # pragma: no cover - best-effort agent robustness
-                    _write_response(conn, {"ok": False, "error": str(exc)})
+                    else:
+                        _write_response(conn, {"ok": False, "error": "unsupported action"})
+            except OSError:
+                pass  # A failed peer must not stop the listener.
+            if shutdown:
+                return 0
     finally:
         try:
             server.close()

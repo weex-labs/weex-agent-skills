@@ -24,7 +24,7 @@ npx skills add https://github.com/weex-labs/weex-agent-skills --all
 
 OpenClaw users should use the dedicated [Git and symlink workflow](#install-or-update-openclaw) below instead of this `npx` command.
 
-2. After installation, mention the skill you want to use in chat:
+2. Use Python 3.11 or newer and [install the matching MCP wheel](skills/weex-trader-skill/references/script-operations.md#installing-the-verified-mcp-wheel) in Trader's Python environment. Use the wheel supplied with the release bundle or obtain the exact wheel specified by the [artifact pin](skills/weex-trader-skill/references/mcp-capability-mapping.json) for a source checkout. Trader uses MCP in Embedded mode (`embedded`) and needs no separate MCP server or Broker OAuth. Then mention the skill in chat:
 
 ```text
 Use $weex-trader-skill to check the latest BTCUSDT spot price.
@@ -74,7 +74,7 @@ What approval means:
 - The per-leg and cumulative limits apply to conservative U estimates, not requested or actual fill amounts. An accepted estimate remains consumed for the authorization period and is not refunded by later reconciliation.
 - Expiry or revocation blocks future automatic reservations. Retiring a strategy also permanently blocks new authorizations for that strategy identity. These actions do not cancel, retry, or amend orders already submitted to WEEX.
 
-Only official Spot/Futures operations with fresh, complete WEEX facts can enter the automatic path. Batch legs are quota-checked and reserved atomically, then audited with strategy, authorization, usage, group, client order ID, and WEEX order ID. Accepted estimates are not refunded by later reconciliation; explicit rejections release their reservation; uncertain results or mappings return to manual review without retry. Full-position TP/SL, unproven reduce-only behavior, stale/degraded data, missing conversion/depth/leverage/fee facts, scope or quota violations, revoked/expired authorizations, state conflicts, and unknown operations never submit automatically.
+Only official Spot/Futures operations with fresh, complete WEEX facts can enter the automatic path. After read-only preparation, all legs of an automatic submission reserve quota in the same local transaction that records its execution grant. Audit records track strategy, authorization, usage, group, client order ID, and WEEX order ID. Accepted estimates are not refunded by later reconciliation; explicit rejections release their reservation; uncertain results or mappings return to manual review without retry. Full-position TP/SL, unproven reduce-only behavior, stale/degraded data, missing conversion/depth/leverage/fee facts, scope or quota violations, revoked/expired authorizations, state conflicts, and unknown operations never submit automatically.
 
 Use the saved-profile JSON facade in `skills/weex-trader-skill/scripts/weex_auto_trade.py` for lifecycle, `submit-auto`, recovery, event, and read-only reconciliation operations. Strategies call that CLI as a subprocess; direct state imports, injected production collaborators, raw credentials, and direct database writes are unsupported. Local owner-only permissions and integrity checks are misuse/corruption controls, not identity authentication or tamper-proofing against an attacker controlling the same OS user or Agent. Ordinary accepted notifications may be aggregated for 60 seconds; exception notifications are immediate and attempted once. See [Script operations](skills/weex-trader-skill/references/script-operations.md) for the exact JSON commands.
 
@@ -128,9 +128,9 @@ Example prompts:
 
 Use [`weex-partner-skill`](skills/weex-partner-skill/SKILL.md) for read-only WEEX Partner referral, commission, direct-user asset/trade, sub-agent, relationship, asset, and deal-data queries.
 
-It reuses the same saved profile and Application Vault as `weex-trader-skill`; REST access and credentials remain in trader. A Partner-capable profile can still place normal orders through trader's existing preview and explicit confirmation gates.
+It reuses the same saved profile and Application Vault as `weex-trader-skill`. Trader retains profile/Vault selection and the compatibility envelope, while the verified MCP owns Partner REST routing, signing, and HTTPS transport. A Partner-capable profile can still place normal orders through trader's existing preview and explicit confirmation gates.
 
-Partner-only turns use trader's safe Partner preflight, which reports the selected profile identity and `partner_production|partner_test` label without placing the concrete test origin, API-key hint, or unrelated profile routing metadata in the tool transcript.
+Partner-only turns use trader's safe Partner preflight, which verifies Local MCP readiness and reports only safe runtime state, the selected profile identity, and the `partner_production|partner_test` label without placing the concrete test origin, API-key hint, or unrelated profile routing metadata in the tool transcript.
 
 Example: `"Use $weex-partner-skill to query my commission for the official default time range and explain the actual UTC range."`
 

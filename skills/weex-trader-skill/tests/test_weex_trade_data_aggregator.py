@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import io
+import json
+import os
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 
@@ -16,6 +19,35 @@ if str(SCRIPTS) not in sys.path:
 import weex_trade_data_aggregator as aggregator  # noqa: E402
 import weex_risk_review_core as risk_review  # noqa: E402
 
+
+def _spot_failure(
+    endpoint_key: str,
+    *,
+    code: str | None = None,
+    http_status: int | None = None,
+    error_code: str = "upstream_error",
+    public: bool = False,
+) -> aggregator.AggregationInputError:
+    fetcher = aggregator.WeexApiFetcher()
+    api = mock.Mock(ENDPOINTS={endpoint_key: object()})
+    client = mock.Mock()
+    client.read_endpoint.return_value = {
+        "ok": False,
+        "status": None if public else http_status,
+        "error": {
+            "code": error_code,
+            "details": {"upstream_code": code, "http_status": http_status if public else None},
+        },
+    }
+    builder = "_build_public_spot_client" if public else "_build_spot_client"
+    with mock.patch.object(fetcher, builder, return_value=(api, client)):
+        try:
+            fetcher._send_spot_request(
+                profile_name="demo", endpoint_key=endpoint_key, query={}, public=public,
+            )
+        except aggregator.AggregationInputError as exc:
+            return exc
+    raise AssertionError("A failed MCP read must raise AggregationInputError")
 
 class WindowSplitTests(unittest.TestCase):
     def test_split_time_range_chunks_ranges_larger_than_ninety_days(self) -> None:
@@ -30,7 +62,244 @@ class WindowSplitTests(unittest.TestCase):
         self.assertEqual(windows[1].end_ms, end_ms)
 
 
+class McpReadBoundaryTests(unittest.TestCase):
+    @staticmethod
+    def _fixture_contract_routes():
+        live_origin = "https://stg-api-contract.weex.tech"
+        demo_origin = "https://stg-api-sim.weex.tech"
+        profile = SimpleNamespace(profile_id="profile-a", name="main", contract_base_url=live_origin, demo_base_url=demo_origin)
+        endpoints = {
+            key: key for key in (
+                "account.get_account_balance", "sim.account.get_account_balance", "sim.account.get_all_positions",
+                "sim.transaction.get_order_history", "market.get_symbol_price", "market.get_history_klines",
+            )
+        }
+        contract_api = mock.Mock(ENDPOINTS=endpoints)
+        contract_api.resolve_runtime_profile.return_value = profile
+
+        def read_settings(*, profile, active_product, explicit_futures_base_url=None, trading_mode="live"):
+            saved = (profile.demo_base_url if trading_mode == "demo" else profile.contract_base_url) if profile else None
+            return SimpleNamespace(
+                profile_id=profile.profile_id if profile else None,
+                futures_base_url=explicit_futures_base_url or saved or live_origin,
+                timeout_seconds=10, locale="en-US",
+            )
+
+        calls = []
+
+        def make_client(**kwargs):
+            origin = kwargs["base_url"]
+            client = mock.Mock(base_url=origin)
+
+            def read_endpoint(*, endpoint, query, body):
+                calls.append((endpoint, origin, query))
+                data = [] if endpoint in {"sim.transaction.get_order_history", "market.get_history_klines"} else {"origin": origin}
+                return {"ok": True, "data": data}
+
+            client.read_endpoint.side_effect = read_endpoint
+            return client
+
+        contract_api.WeexContractClient.side_effect = make_client
+        return live_origin, demo_origin, contract_api, read_settings, calls
+
+    def test_bound_futures_fetcher_does_not_reuse_live_client_for_demo_reads(self) -> None:
+        fetcher = aggregator.WeexApiFetcher(bind_account=True)
+        live, demo, contract_api, resolver, calls = self._fixture_contract_routes()
+        with (
+            mock.patch.object(fetcher, "_contract_module", return_value=contract_api),
+            mock.patch.object(aggregator, "resolve_local_mcp_read_settings", side_effect=resolver),
+        ):
+            fetcher.fetch_futures_balance(profile_name="main")
+            fetcher.fetch_futures_balance(profile_name="main", trading_mode="demo")
+            fetcher.fetch_futures_positions(profile_name="main", trading_mode="demo")
+            fetcher.fetch_futures_orders(profile_name="main", trading_mode="demo", start_ms=10, end_ms=20, symbol="BTCUSDT")
+            fetcher.fetch_futures_balance(profile_name="main")
+
+        self.assertEqual([(endpoint, origin) for endpoint, origin, _ in calls], [
+            ("account.get_account_balance", live), ("sim.account.get_account_balance", demo),
+            ("sim.account.get_all_positions", demo), ("sim.transaction.get_order_history", demo),
+            ("account.get_account_balance", live),
+        ])
+        self.assertEqual(calls[3][2]["symbol"], "BTCUSDT")
+        self.assertEqual(calls[3][2]["limit"], aggregator.FUTURES_ORDER_LIMIT)
+
+    def test_public_futures_demo_uses_saved_demo_route_without_credentials(self) -> None:
+        fetcher = aggregator.WeexApiFetcher()
+        _, demo, contract_api, _, calls = self._fixture_contract_routes()
+        profile = contract_api.resolve_runtime_profile.return_value
+        with mock.patch.object(fetcher, "_contract_module", return_value=contract_api):
+            for configured, expected in ((demo, demo), ("", "https://api-sim.weex.com")):
+                with self.subTest(configured=configured):
+                    profile.demo_base_url = configured
+                    result = fetcher._send_contract_request(
+                        profile_name="main", endpoint_key="market.get_symbol_price", query={"symbol": "BTCUSDT"},
+                        public=True, trading_mode="demo",
+                    )
+                    self.assertEqual(result, {"origin": expected})
+                    self.assertEqual(calls[-1], ("market.get_symbol_price", expected, {"symbol": "BTCUSDT"}))
+        kwargs = contract_api.WeexContractClient.call_args.kwargs
+        self.assertIsNone(kwargs["mcp_read_settings"].profile_id)
+        for field in ("api_key", "api_secret", "api_passphrase", "profile_name"):
+            self.assertIsNone(kwargs[field])
+        contract_api.ensure_private_runtime_ready.assert_not_called()
+
+    def test_demo_account_aggregation_stops_with_a_structured_missing_origin_error(self) -> None:
+        _, _, contract_api, _, _ = self._fixture_contract_routes()
+        contract_api.resolve_runtime_profile.return_value.demo_base_url = None
+        out = io.StringIO()
+        with (
+            mock.patch.object(aggregator.WeexApiFetcher, "_contract_module", return_value=contract_api),
+            mock.patch("sys.stdout", out),
+        ):
+            exit_code = aggregator.main([
+                "collect-account-risk", "--profile", "main", "--market", "futures", "--trading-mode", "demo",
+            ])
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(json.loads(out.getvalue())["code"], "demo_profile_origin_required")
+        contract_api.WeexContractClient.assert_not_called()
+
+    def test_public_futures_read_uses_the_named_profile_route_without_credentials(self) -> None:
+        fetcher = aggregator.WeexApiFetcher()
+        contract_api = fetcher._contract_module()
+        stg_origin = "https://stg-api-contract.weex.tech"
+        profile = mock.Mock(contract_base_url=stg_origin)
+        with (
+            mock.patch.object(contract_api, "refresh_agent_records"),
+            mock.patch.object(contract_api, "resolve_runtime_profile", return_value=profile) as resolve,
+            mock.patch.object(contract_api, "WeexContractClient") as client_cls,
+        ):
+            client_cls.return_value.read_endpoint.return_value = {"ok": True, "data": {"price": "100"}}
+            payload = fetcher._send_contract_request(
+                profile_name="stg", endpoint_key="market.get_symbol_price",
+                query={"symbol": "BTCUSDT", "priceType": "MARK"}, public=True,
+            )
+
+        self.assertEqual(payload, {"price": "100"})
+        kwargs = client_cls.call_args.kwargs
+        self.assertEqual(kwargs["base_url"], stg_origin)
+        self.assertIsNone(kwargs["mcp_read_settings"].profile_id)
+        for key in ("api_key", "api_secret", "api_passphrase", "profile_name"):
+            self.assertIsNone(kwargs[key])
+        resolve.assert_called_once_with(requested_profile="stg", allow_invalid_default=False)
+
+    def test_contract_fetcher_uses_explicit_read_endpoint_without_prepare_or_send(self) -> None:
+        fetcher = aggregator.WeexApiFetcher()
+        endpoint = object()
+        contract_api = mock.Mock()
+        contract_api.ENDPOINTS = {"market.get_server_time": endpoint}
+        client = mock.Mock()
+        client.read_endpoint.return_value = {
+            "ok": True,
+            "status": 200,
+            "data": {"serverTime": 123},
+        }
+
+        with mock.patch.object(
+            fetcher,
+            "_build_public_contract_client",
+            return_value=(contract_api, client),
+        ):
+            payload = fetcher._send_contract_request(
+                profile_name="",
+                endpoint_key="market.get_server_time",
+                query={},
+                public=True,
+            )
+
+        self.assertEqual(payload, {"serverTime": 123})
+        client.read_endpoint.assert_called_once_with(
+            endpoint=endpoint,
+            query={},
+            body={},
+        )
+        client.describe_request.assert_not_called()
+
+    def test_spot_fetcher_uses_explicit_read_endpoint_without_prepare_or_send(self) -> None:
+        fetcher = aggregator.WeexApiFetcher()
+        endpoint = object()
+        spot_api = mock.Mock()
+        spot_api.ENDPOINTS = {"spot.market.get_ticker_info": endpoint}
+        client = mock.Mock()
+        client.read_endpoint.return_value = {
+            "ok": True,
+            "status": 200,
+            "data": {"symbol": "BTCUSDT", "price": "100"},
+        }
+
+        with mock.patch.object(
+            fetcher,
+            "_build_public_spot_client",
+            return_value=(spot_api, client),
+        ):
+            payload = fetcher._send_spot_request(
+                profile_name="",
+                endpoint_key="spot.market.get_ticker_info",
+                query={"symbol": "BTCUSDT"},
+                public=True,
+            )
+
+        self.assertEqual(payload, {"symbol": "BTCUSDT", "price": "100"})
+        client.read_endpoint.assert_called_once_with(
+            endpoint=endpoint,
+            query={"symbol": "BTCUSDT"},
+            body={},
+        )
+        client.describe_request.assert_not_called()
+
+
 class ReplayCollectionTests(unittest.TestCase):
+    def test_normalized_fills_preserve_reported_assets_and_do_not_guess(self) -> None:
+        for market in ("spot", "futures"):
+            with self.subTest(market=market):
+                rows = aggregator._normalize_fills([
+                    {"symbol": "BTCUSDT", "commission": "0.01", "commissionAsset": "btc", "isMaker": True},
+                    {"symbol": "BTCUSDT", "commission": "1", "commissionAsset": None, "maker": False},
+                    {"symbol": "BTCUSDT", "commission": "0", "isMaker": None},
+                ], market)
+                self.assertEqual([row.get("commission_asset") for row in rows], ["BTC", None, None])
+                self.assertEqual([row.get("is_maker") for row in rows], [True, False, None])
+                self.assertTrue(all(row.get("realized_pnl_asset") is None for row in rows))
+
+    def test_replay_reports_missing_futures_realized_pnl_asset_without_guessing(self) -> None:
+        analysis_scripts = ROOT.parent / "weex-analysis-skill" / "scripts"
+        with mock.patch.object(sys, "path", [str(analysis_scripts), *sys.path]):
+            from weex_analysis_cli import analyze_replay
+
+        fetcher = mock.Mock()
+        fetcher.fetch_futures_balance.return_value = [{"asset": "USDT", "balance": "1000"}]
+        fetcher.fetch_futures_positions.return_value = []
+        fetcher.fetch_futures_orders.return_value = []
+        fetcher.fetch_futures_historical_pending_orders.return_value = []
+        fetcher.fetch_futures_klines.return_value = []
+        fetcher.fetch_futures_bills.return_value = {"items": [{
+            "billId": 31, "asset": "USDT", "symbol": "BTCUSDT", "income": "10",
+            "incomeType": "position_close_long", "time": 1710001800000,
+        }]}
+        common = {"symbol": "BTCUSDT", "positionSide": "LONG", "qty": "0.01",
+                  "commission": "0.5", "commissionAsset": "USDT", "maker": False}
+        opening = {**common, "id": 21, "orderId": 11, "side": "BUY", "price": "65000",
+                   "quoteQty": "650", "realizedPnl": "0", "time": 1710000000000}
+        closing = {**common, "id": 22, "orderId": 12, "side": "SELL", "price": "66000",
+                   "quoteQty": "660", "realizedPnl": "10", "time": 1710001800000}
+        reason = "futures_realized_pnl_asset_unavailable"
+        for explicit_asset, expected_net in ((None, None), ("USDT", 9.0), ("USDC", None)):
+            with self.subTest(explicit_asset=explicit_asset):
+                fetcher.fetch_futures_fills.return_value = [
+                    opening, {**closing, **({"realizedPnlAsset": explicit_asset} if explicit_asset else {})},
+                ]
+                payload = aggregator.TradeDataAggregator(fetcher=fetcher).collect_replay_payload(
+                    profile_name="fixture", market="futures", period="7d", symbol="BTCUSDT",
+                )
+                self.assertEqual(payload["reconstructed_closed_trade_count"], 1)
+                self.assertEqual(payload["fills"][1]["realized_pnl"], 10.0)
+                self.assertEqual(payload["fills"][1]["realized_pnl_asset"], explicit_asset)
+                self.assertEqual(payload["fills"][1]["commission_asset"], "USDT")
+                report = analyze_replay(payload)
+                self.assertEqual(report["metrics"]["net_pnl"], expected_net)
+                self.assertEqual(report["metrics"]["net_pnl_asset"], "USDT" if expected_net is not None else None)
+                self.assertEqual(reason in payload["degraded_reasons"], explicit_asset is None)
+                self.assertEqual(reason in report["degraded_reasons"], explicit_asset is None)
+
     def test_account_risk_normalizes_separated_position_identity(self) -> None:
         fetcher = mock.Mock()
         fetcher.fetch_futures_balance.return_value = []
@@ -347,6 +616,7 @@ class ReplayCollectionTests(unittest.TestCase):
         fetcher.fetch_futures_positions.assert_called_once_with(profile_name="demo", trading_mode="demo")
         fetcher.fetch_futures_orders.assert_called_once()
         self.assertEqual(fetcher.fetch_futures_orders.call_args.kwargs["trading_mode"], "demo")
+        self.assertEqual(fetcher.fetch_futures_klines.call_args.kwargs.get("trading_mode"), "demo")
         fetcher.fetch_futures_fills.assert_not_called()
         fetcher.fetch_futures_bills.assert_not_called()
         fetcher.fetch_futures_historical_pending_orders.assert_not_called()
@@ -878,9 +1148,7 @@ class ReplayCollectionTests(unittest.TestCase):
 
     def test_collect_replay_payload_degrades_when_spot_balance_endpoint_is_unavailable(self) -> None:
         fetcher = mock.Mock()
-        fetcher.fetch_spot_balance.side_effect = aggregator.AggregationInputError(
-            "Spot request failed for spot.account.get_account_balance: {'code': -1000, 'msg': 'An unknown error occurred.'}"
-        )
+        fetcher.fetch_spot_balance.side_effect = _spot_failure("spot.account.get_account_balance", code="-1000", http_status=200)
         fetcher.fetch_spot_orders.return_value = []
         fetcher.fetch_spot_fills.return_value = []
         fetcher.fetch_spot_bills.return_value = {"items": []}
@@ -911,9 +1179,7 @@ class ReplayCollectionTests(unittest.TestCase):
         fetcher.fetch_spot_orders.return_value = []
         fetcher.fetch_spot_fills.return_value = []
         fetcher.fetch_spot_bills.return_value = {"items": []}
-        fetcher.fetch_spot_klines.side_effect = aggregator.AggregationInputError(
-            "Spot request failed for spot.market.get_k_line_data: {'code': 429, 'data': {}, 'msg': 'Rate limit exceeded.'}"
-        )
+        fetcher.fetch_spot_klines.side_effect = _spot_failure("spot.market.get_k_line_data", http_status=429, public=True)
         trade_aggregator = aggregator.TradeDataAggregator(fetcher=fetcher)
 
         result = trade_aggregator.collect_replay_payload(
@@ -936,9 +1202,7 @@ class ReplayCollectionTests(unittest.TestCase):
         }
         fetcher.fetch_spot_orders.return_value = []
         fetcher.fetch_spot_fills.return_value = []
-        fetcher.fetch_spot_bills.side_effect = aggregator.AggregationInputError(
-            "Spot request failed for spot.account.get_bill_records: {'code': -1059, 'msg': 'Too many high-frequency order requests in current window'}"
-        )
+        fetcher.fetch_spot_bills.side_effect = _spot_failure("spot.account.get_bill_records", code="-1059", http_status=400)
         fetcher.fetch_spot_klines.return_value = [
             [1710000000000, "64000", "66000", "63500", "65000", "90", 1710003599999, "270000", 80]
         ]
@@ -1247,9 +1511,7 @@ class ReplayCollectionTests(unittest.TestCase):
 
     def test_collect_order_risk_payload_degrades_when_spot_balance_endpoint_is_unavailable(self) -> None:
         fetcher = mock.Mock()
-        fetcher.fetch_spot_balance.side_effect = aggregator.AggregationInputError(
-            "Spot request failed for spot.account.get_account_balance: {'code': -1000, 'msg': 'An unknown error occurred.'}"
-        )
+        fetcher.fetch_spot_balance.side_effect = _spot_failure("spot.account.get_account_balance", code="-1000", http_status=200)
         fetcher.fetch_spot_orders.return_value = []
         fetcher.fetch_spot_open_orders.return_value = []
         fetcher.fetch_spot_latest_price.return_value = {
@@ -1490,7 +1752,7 @@ class ReplayCollectionTests(unittest.TestCase):
         self.assertEqual(eth_position["mark_price"], 3150.0)
         self.assertEqual(eth_position["notional"], 1575.0)
         self.assertEqual(result["positions"][0]["unrealized_pnl"], 51.2)
-        fetcher.fetch_futures_latest_price.assert_called_once_with(symbol="ETHUSDT")
+        fetcher.fetch_futures_latest_price.assert_called_once_with(profile_name="demo", symbol="ETHUSDT")
 
     def test_collect_account_risk_payload_does_not_use_open_value_when_market_lookup_fails(self) -> None:
         fetcher = mock.Mock()
@@ -1571,9 +1833,7 @@ class ReplayCollectionTests(unittest.TestCase):
 
     def test_collect_account_risk_payload_degrades_when_spot_balance_endpoint_is_unavailable(self) -> None:
         fetcher = mock.Mock()
-        fetcher.fetch_spot_balance.side_effect = aggregator.AggregationInputError(
-            "Spot request failed for spot.account.get_account_balance: {'code': -1000, 'msg': 'An unknown error occurred.'}"
-        )
+        fetcher.fetch_spot_balance.side_effect = _spot_failure("spot.account.get_account_balance", code="-1000", http_status=200)
         fetcher.fetch_spot_orders.return_value = []
         fetcher.fetch_spot_open_orders.return_value = []
         fetcher.fetch_spot_latest_price.return_value = {
@@ -1655,8 +1915,8 @@ class ReplayCollectionTests(unittest.TestCase):
 
     def test_fetch_futures_orders_paginates_until_page_is_exhausted(self) -> None:
         fetcher = aggregator.WeexApiFetcher()
-        first_page = [{"orderId": index, "symbol": "BTCUSDT"} for index in range(1000)]
-        second_page = [{"orderId": 1001, "symbol": "BTCUSDT"}]
+        first_page = [{"orderId": index, "symbol": "BTCUSDT"} for index in range(1, 101)]
+        second_page = [{"orderId": 101, "symbol": "BTCUSDT"}]
 
         with mock.patch.object(
             fetcher,
@@ -1674,9 +1934,11 @@ class ReplayCollectionTests(unittest.TestCase):
                 symbol="BTCUSDT",
             )
 
-        self.assertEqual(len(payload), 1001)
-        self.assertEqual(payload[-1], {"orderId": 1001, "symbol": "BTCUSDT"})
-        self.assertEqual(send_mock.call_count, 2)
+        self.assertEqual(payload, first_page + second_page)
+        self.assertEqual(
+            [(c.kwargs["query"]["page"], c.kwargs["query"]["limit"]) for c in send_mock.call_args_list],
+            [(0, 100), (1, 100)],
+        )
 
     def test_fetch_futures_fills_splits_requests_into_seven_day_windows(self) -> None:
         fetcher = aggregator.WeexApiFetcher()
@@ -1768,19 +2030,23 @@ class ReplayCollectionTests(unittest.TestCase):
         self.assertEqual(payload, [])
         self.assertGreater(len(bodies), 1)
         for body in bodies:
-            exclusive_after = int(body.get("after", -1))
             self.assertLessEqual(
-                int(body["before"]) - exclusive_after,
-                (90 * aggregator.DAY_MS) + 1,
+                int(body["before"]) - int(body["after"]),
+                90 * aggregator.DAY_MS,
             )
+        self.assertEqual(
+            [body["before"] for body in bodies[:-1]], [body["after"] for body in bodies[1:]],
+        )
 
-    def test_fetch_spot_bills_maps_closed_windows_to_gapless_strict_bounds(self) -> None:
+    def test_fetch_spot_bills_maps_closed_windows_to_gapless_half_open_bounds(self) -> None:
         fetcher = aggregator.WeexApiFetcher()
         bodies: list[dict[str, object]] = []
-        full_page = [
-            {"billId": str(index), "cTime": str(1000 + index)}
-            for index in range(aggregator.SPOT_BILL_LIMIT)
+        times = [
+            999, 1000, 3_601_000, 3_601_001, 7_201_000, 7_201_001,
+            *range(2_000, 2_000 + aggregator.SPOT_BILL_LIMIT // 2),
+            *range(4_000_000, 4_000_000 + aggregator.SPOT_BILL_LIMIT // 2),
         ]
+        rows = [{"billId": str(index), "cTime": str(time)} for index, time in enumerate(times)]
 
         def fake_send_spot_request(
             *,
@@ -1794,10 +2060,16 @@ class ReplayCollectionTests(unittest.TestCase):
             self.assertEqual(endpoint_key, "spot.account.get_bill_records")
             self.assertEqual(query, {})
             bodies.append(dict(body or {}))
-            return {"items": full_page if len(bodies) == 1 else []}
+            request = bodies[-1]
+            self.assertEqual(set(request), {"after", "before", "limit"})
+            matches = [
+                row for row in rows
+                if int(request["after"]) <= int(row["cTime"]) < int(request["before"])
+            ]
+            return {"items": matches[: int(request["limit"])]}
 
         with mock.patch.object(fetcher, "_send_spot_request", side_effect=fake_send_spot_request):
-            fetcher.fetch_spot_bills(
+            payload = fetcher.fetch_spot_bills(
                 profile_name="demo",
                 start_ms=1000,
                 end_ms=7_201_000,
@@ -1807,13 +2079,17 @@ class ReplayCollectionTests(unittest.TestCase):
         self.assertEqual(
             [(body["after"], body["before"]) for body in bodies],
             [
-                (999, 7_201_001),
-                (999, 3_601_001),
-                (3_601_000, 7_201_001),
+                (1000, 7_201_001),
+                (1000, 3_601_001),
+                (3_601_001, 7_201_001),
             ],
         )
+        self.assertEqual(
+            sorted(int(row["cTime"]) for row in payload),
+            sorted(time for time in times if 1000 <= time <= 7_201_000),
+        )
 
-    def test_fetch_spot_bills_omits_negative_after_at_epoch_start(self) -> None:
+    def test_fetch_spot_bills_sends_inclusive_epoch_start(self) -> None:
         fetcher = aggregator.WeexApiFetcher()
         with mock.patch.object(fetcher, "_send_spot_request", return_value={"items": []}) as send_mock:
             fetcher.fetch_spot_bills(
@@ -1824,11 +2100,53 @@ class ReplayCollectionTests(unittest.TestCase):
             )
 
         body = send_mock.call_args.kwargs["body"]
-        self.assertNotIn("after", body)
+        self.assertEqual(body["after"], 0)
         self.assertEqual(body["before"], 1001)
 
 
 class ProfileCollectionTests(unittest.TestCase):
+    def test_profile_30d_history_covers_the_full_range_in_ordered_windows(self) -> None:
+        import weex_contract_api as contract
+
+        end_ms = 1_790_000_000_000
+        start_ms = end_ms - 30 * aggregator.DAY_MS
+        expected = [
+            (start, min(start + 7 * aggregator.DAY_MS - 1, end_ms))
+            for start in range(start_ms, end_ms + 1, 7 * aggregator.DAY_MS)
+        ]
+
+        for fail_last in (False, True):
+            with self.subTest(fail_last=fail_last):
+                fetcher = aggregator.WeexApiFetcher()
+                client = mock.Mock()
+                seen = []
+
+                def read(*, endpoint, query, body):
+                    if endpoint.key == "transaction.get_order_history":
+                        start, end = query["startTime"], query["endTime"]
+                        seen.append((start, end, query["page"], query["limit"]))
+                        if end - start >= 7 * aggregator.DAY_MS or (fail_last and end == end_ms):
+                            return {"ok": False, "status": 400, "error": {
+                                "code": "upstream_error", "details": {"http_status": 400, "upstream_code": "-1140"},
+                            }}
+                    return {"ok": True, "data": []}
+
+                client.read_endpoint.side_effect = read
+                collect = aggregator.TradeDataAggregator(fetcher=fetcher)
+                with (
+                    mock.patch.object(aggregator.time, "time", return_value=end_ms / 1000),
+                    mock.patch.object(aggregator, "PROFILE_PERIODS", ("30d",)),
+                    mock.patch.object(fetcher, "_build_contract_client", return_value=(contract, client)),
+                    mock.patch.object(fetcher, "_build_public_contract_client", return_value=(contract, client)),
+                ):
+                    if fail_last:
+                        with self.assertRaisesRegex(aggregator.AggregationInputError, "-1140"):
+                            collect.collect_profile_payload(profile_name="fixture", market="futures", symbol="ETHUSDT")
+                    else:
+                        payload = collect.collect_profile_payload(profile_name="fixture", market="futures", symbol="ETHUSDT")
+                        self.assertEqual(payload["selected_period"], "30d")
+                self.assertEqual(seen, [(start, end, 0, 100) for start, end in expected])
+
     def test_collect_profile_payload_falls_back_until_sample_is_not_minimal(self) -> None:
         trade_aggregator = aggregator.TradeDataAggregator(fetcher=mock.Mock())
         replay_payloads = [
@@ -1862,6 +2180,39 @@ class ProfileCollectionTests(unittest.TestCase):
         self.assertEqual(result["closed_trade_count"], 12)
         self.assertEqual(result["fills"][0]["symbol"], "ETHUSDT")
         self.assertEqual(result["sample_quality"], "limited")
+
+    def test_collect_profile_keeps_fills_from_previous_window_when_expansion_is_rate_limited(self) -> None:
+        collector = aggregator.TradeDataAggregator(fetcher=mock.Mock())
+        fills = [{"symbol": "BTCUSDT", "order_id": "first"}, {"symbol": "BTCUSDT", "order_id": "last"}]
+        orders = [{"symbol": "BTCUSDT", "order_id": "last"}]
+        previous = {
+            "period": "30d", "market": "futures", "closed_trade_count": 1, "fills": fills, "orders": orders,
+            "time_range": {"start_ms": 10, "end_ms": 40}, "partial": False, "degraded_reasons": [], "constraints": [],
+        }
+        limited = {
+            "period": "90d", "market": "futures", "closed_trade_count": 0, "fills": [],
+            "orders": [{"symbol": "BTCUSDT", "order_id": "older-only"}],
+            "time_range": {"start_ms": 1, "end_ms": 40}, "partial": True,
+            "degraded_reasons": ["futures_order_history_rate_limited"],
+        }
+        with mock.patch.object(collector, "collect_replay_payload", side_effect=[previous, limited]) as collect:
+            result = collector.collect_profile_payload(profile_name="fixture", market="futures", symbol="BTCUSDT")
+
+        self.assertEqual([call.kwargs["period"] for call in collect.call_args_list], ["30d", "90d"])
+        self.assertEqual(result["selected_period"], "30d")
+        self.assertEqual(result["time_range"], {"start_ms": 10, "end_ms": 40})
+        self.assertEqual(result["fills"], fills)
+        self.assertEqual(result["orders"], orders)
+        self.assertEqual(result["closed_trade_count"], 1)
+        self.assertFalse(result["fallback_applied"])
+        self.assertTrue(result["partial"])
+        self.assertIn("futures_order_history_rate_limited", result["degraded_reasons"])
+        constraint = next(
+            item["message"] for item in result["constraints"]
+            if item["code"] == "profile_window_expansion_rate_limited"
+        )
+        self.assertIn("90d", constraint)
+        self.assertIn("30d", constraint)
 
     def test_collect_profile_payload_uses_closed_trade_count_for_sample_gate_when_reconstruction_is_partial(self) -> None:
         trade_aggregator = aggregator.TradeDataAggregator(fetcher=mock.Mock())
@@ -2136,6 +2487,7 @@ class AggregatorCliTests(unittest.TestCase):
         fetcher.fetch_futures_balance.assert_called_once_with(profile_name="demo", trading_mode="demo")
         fetcher.fetch_futures_positions.assert_called_once_with(profile_name="demo", trading_mode="demo")
         self.assertEqual(fetcher.fetch_futures_orders.call_args.kwargs["trading_mode"], "demo")
+        self.assertEqual(fetcher.fetch_futures_latest_price.call_args.kwargs.get("trading_mode"), "demo")
         fetcher.fetch_futures_open_orders.assert_not_called()
         fetcher.fetch_futures_pending_orders.assert_not_called()
 
@@ -2162,12 +2514,11 @@ class AggregatorCliTests(unittest.TestCase):
             )
 
         self.assertEqual(result["user_environment_prefix"], "当前交易环境：模拟盘")
+        self.assertEqual(result["language"], "zh")
 
     def test_main_returns_structured_json_when_aggregation_fails(self) -> None:
         aggregator_instance = mock.Mock()
-        aggregator_instance.collect_account_risk_payload.side_effect = aggregator.AggregationInputError(
-            "Spot request failed for spot.account.get_account_balance: {'code': -1000, 'msg': 'An unknown error occurred.'}"
-        )
+        aggregator_instance.collect_account_risk_payload.side_effect = _spot_failure("spot.account.get_account_balance", code="-1000", http_status=200)
 
         with mock.patch.object(aggregator, "TradeDataAggregator", return_value=aggregator_instance):
             stream = io.StringIO()
@@ -2198,10 +2549,225 @@ class ApiFetcherTests(unittest.TestCase):
                 "symbol": "BTCUSDT",
                 "startTime": 10,
                 "endTime": 20,
-                "limit": 1000,
+                "limit": 100,
                 "page": 0,
             },
         )
+
+    def test_repeated_futures_history_uses_bounded_time_windows_without_losing_orders(self) -> None:
+        fetcher = aggregator.WeexApiFetcher()
+        records = [
+            {"orderId": index, "symbol": "BTCUSDT", "time": index}
+            for index in (12, 17, 18)
+        ]
+        queries = []
+
+        def fetch(*, query, **_):
+            if len(queries) == 7:
+                self.fail("order history kept asking for the same page")
+            queries.append((query["startTime"], query["endTime"], query["page"]))
+            return [
+                row for row in reversed(records)
+                if query["startTime"] <= row["time"] <= query["endTime"]
+            ][:query["limit"]]
+
+        with mock.patch.object(aggregator, "FUTURES_ORDER_LIMIT", 2), mock.patch.object(
+            fetcher, "_send_contract_request", side_effect=fetch,
+        ):
+            payload = fetcher.fetch_futures_orders(
+                profile_name="demo", start_ms=10, end_ms=19, symbol="BTCUSDT",
+            )
+
+        self.assertCountEqual(payload, records)
+        self.assertEqual(queries[:2], [(10, 19, 0), (10, 19, 1)])
+        self.assertIn((10, 14, 0), queries)
+        self.assertIn((15, 19, 0), queries)
+
+    def test_futures_history_in_one_millisecond_marks_partial_and_keeps_known_rows(self) -> None:
+        fetcher = aggregator.WeexApiFetcher()
+        page = [{"orderId": index, "symbol": "BTCUSDT", "time": 10} for index in (41, 42)]
+        with mock.patch.object(aggregator, "FUTURES_ORDER_LIMIT", 2), mock.patch.object(
+            fetcher, "_send_contract_request", side_effect=[page, page, []],
+        ) as send:
+            payload = fetcher.fetch_futures_orders(
+                profile_name="demo", start_ms=10, end_ms=10, symbol="BTCUSDT",
+            )
+
+        self.assertEqual([c.kwargs["query"]["page"] for c in send.call_args_list], [0, 1])
+        self.assertEqual(payload["items"], page)
+        self.assertTrue(payload["_meta"]["partial"])
+
+    def test_futures_history_request_budget_spans_split_windows(self) -> None:
+        fetcher = aggregator.WeexApiFetcher()
+        page = [{"orderId": 1, "symbol": "BTCUSDT", "time": 10}]
+        with mock.patch.object(aggregator, "FUTURES_ORDER_LIMIT", 1), mock.patch.object(
+            aggregator, "FUTURES_ORDER_HISTORY_MAX_REQUESTS", 3,
+        ), mock.patch.object(fetcher, "_send_contract_request", return_value=page) as send:
+            payload = fetcher.fetch_futures_orders(
+                profile_name="demo", start_ms=10, end_ms=20, symbol="BTCUSDT",
+            )
+
+        self.assertEqual(send.call_count, 3)
+        self.assertEqual(payload["items"], page)
+        self.assertTrue(payload["_meta"]["partial"])
+        self.assertIn("futures_order_history_request_limit", payload["_meta"]["degraded_reasons"])
+
+    def _futures_history_split_responses(self, failure):
+        endpoint = "transaction.get_order_history"
+        api = mock.Mock(ENDPOINTS={endpoint: object()})
+        client = mock.Mock()
+        known = [{"orderId": index, "symbol": "BTCUSDT", "time": index} for index in (17, 18)]
+        sibling = {"orderId": 16, "symbol": "BTCUSDT", "time": 16}
+        client.read_endpoint.side_effect = [
+            {"ok": True, "data": known},
+            {"ok": True, "data": known},
+            failure,
+            {"ok": True, "data": [sibling]},
+        ]
+        return api, client, known, sibling
+
+    def test_futures_history_keeps_known_orders_after_recoverable_child_error(self) -> None:
+        for error, reason in (
+            (
+                {"code": "upstream_error", "details": {"reason": "TimeoutError"}},
+                "futures_order_history_recovery_timeout",
+            ),
+            (
+                {
+                    "code": "invalid_arguments",
+                    "message": "start_time and end_time must span no more than 7776000000 milliseconds.",
+                },
+                "futures_order_history_recovery_time_range",
+            ),
+        ):
+            with self.subTest(reason=reason):
+                api, client, known, sibling = self._futures_history_split_responses(
+                    {"ok": False, "error": error}
+                )
+                fetcher = aggregator.WeexApiFetcher()
+                with (
+                    mock.patch.object(aggregator, "FUTURES_ORDER_LIMIT", 2),
+                    mock.patch.object(fetcher, "_build_contract_client", return_value=(api, client)),
+                ):
+                    result = fetcher.fetch_futures_orders(
+                        profile_name="fixture", start_ms=10, end_ms=19, symbol="BTCUSDT",
+                    )
+                self.assertCountEqual(result["items"], [*known, sibling])
+                self.assertTrue(result["_meta"]["partial"])
+                self.assertIn(reason, result["_meta"]["degraded_reasons"])
+
+    def test_futures_history_rate_limit_stops_recovery_without_losing_known_orders(self) -> None:
+        for status, details in (
+            (429, {"http_status": 429}),
+            (None, {"http_status": 200, "upstream_code": "429"}),
+            (None, {"http_status": 429, "upstream_code": "-1000"}),
+        ):
+            with self.subTest(status=status, details=details):
+                api, client, known, _ = self._futures_history_split_responses(
+                    {"ok": False, "status": status, "error": {"code": "upstream_error", "details": details}}
+                )
+                fetcher = aggregator.WeexApiFetcher()
+                with (
+                    mock.patch.object(aggregator, "FUTURES_ORDER_LIMIT", 2),
+                    mock.patch.object(fetcher, "_build_contract_client", return_value=(api, client)),
+                ):
+                    result = fetcher.fetch_futures_orders(
+                        profile_name="fixture", start_ms=10, end_ms=19, symbol="BTCUSDT",
+                    )
+                self.assertEqual(result["items"], known)
+                self.assertTrue(result["_meta"]["partial"])
+                self.assertIn("futures_order_history_rate_limited", result["_meta"]["degraded_reasons"])
+                self.assertEqual(
+                    [(query["startTime"], query["endTime"], query["page"]) for query in
+                     (call.kwargs["query"] for call in client.read_endpoint.call_args_list)],
+                    [(10, 19, 0), (10, 19, 1), (10, 14, 0)],
+                )
+
+    def test_futures_history_child_does_not_hide_binding_permission_or_ambiguous_errors(self) -> None:
+        for error in (
+            {"code": "reconciliation_binding_mismatch"},
+            {"code": "permission_denied"},
+            {"code": "upstream_error", "details": {"http_status": 403, "upstream_code": "-1056"}},
+            {"code": "upstream_error", "details": {"http_status": 429, "upstream_code": "-1056"}},
+            {"code": "upstream_error", "details": {"http_status": 200, "upstream_code": "-1000"}},
+            {"code": "upstream_error", "details": {"http_status": 400, "upstream_code": "-1140"}},
+            {"code": "upstream_error", "details": {"reason": "URLError"}},
+            {"code": "invalid_arguments", "message": "Unsupported order history symbol."},
+        ):
+            with self.subTest(error=error):
+                api, client, _, _ = self._futures_history_split_responses(
+                    {"ok": False, "error": error}
+                )
+                fetcher = aggregator.WeexApiFetcher()
+                with (
+                    mock.patch.object(aggregator, "FUTURES_ORDER_LIMIT", 2),
+                    mock.patch.object(fetcher, "_build_contract_client", return_value=(api, client)),
+                ):
+                    with self.assertRaises(aggregator.AggregationInputError):
+                        fetcher.fetch_futures_orders(
+                            profile_name="fixture", start_ms=10, end_ms=19, symbol="BTCUSDT",
+                        )
+                self.assertEqual(client.read_endpoint.call_count, 3)
+
+    def test_futures_profile_does_not_continue_other_reads_after_history_recovery_rate_limit(self) -> None:
+        import weex_contract_api as contract
+
+        fetcher = aggregator.WeexApiFetcher()
+        client = mock.Mock()
+        looked_up = []
+        def read(*, endpoint, query, body):
+            looked_up.append(endpoint.key)
+            if endpoint.key != "transaction.get_order_history":
+                self.assertIn(endpoint.key, ("account.get_account_balance", "account.get_all_positions"))
+                return {"ok": True, "data": []}
+            if len(looked_up) == 5:
+                return {"ok": False, "status": 429, "error": {"code": "upstream_error"}}
+            return {"ok": True, "data": [
+                {"orderId": 1, "symbol": "BTCUSDT", "time": query["endTime"], "status": "NEW"}
+            ]}
+        client.read_endpoint.side_effect = read
+        collect = aggregator.TradeDataAggregator(fetcher=fetcher)
+        with (
+            mock.patch.object(aggregator, "FUTURES_ORDER_LIMIT", 1),
+            mock.patch.object(fetcher, "_build_contract_client", return_value=(contract, client)),
+        ):
+            result = collect.collect_profile_payload(profile_name="fixture", market="futures", symbol="BTCUSDT")
+
+        self.assertEqual(len(looked_up), 5)
+        self.assertEqual(result["selected_period"], "30d")
+        self.assertTrue(result["partial"])
+        self.assertIn("futures_order_history_rate_limited", result["degraded_reasons"])
+        self.assertIn("futures_order_history_rate_limited", {item["code"] for item in result["constraints"]})
+        self.assertEqual([item["order_id"] for item in result["orders"]], ["1"])
+
+    def test_futures_risk_keeps_known_history_without_more_reads_after_recovery_rate_limit(self) -> None:
+        for kind in ("order", "account"):
+            with self.subTest(kind=kind):
+                fetcher = mock.Mock()
+                fetcher.fetch_futures_balance.return_value = []
+                fetcher.fetch_futures_positions.return_value = []
+                fetcher.fetch_futures_orders.return_value = {
+                    "items": [{"orderId": 1, "symbol": "BTCUSDT", "time": 1000, "status": "NEW"}],
+                    "_meta": {"partial": True, "degraded_reasons": ["futures_order_history_rate_limited"]},
+                }
+                fetcher.fetch_futures_open_orders.side_effect = AssertionError("unexpected read after rate limit")
+                collector = aggregator.TradeDataAggregator(fetcher=fetcher)
+                if kind == "order":
+                    result = collector.collect_order_risk_payload(
+                        profile_name="fixture", market="futures", raw_order={"symbol": "BTCUSDT"},
+                    )
+                else:
+                    result = collector.collect_account_risk_payload(
+                        profile_name="fixture", market="futures", symbol="BTCUSDT",
+                    )
+
+                self.assertTrue(result["partial"])
+                self.assertIn("futures_order_history_rate_limited", result["degraded_reasons"])
+                self.assertIn("futures_order_history_rate_limited", {item["code"] for item in result["constraints"]})
+                self.assertEqual([item["order_id"] for item in result["recent_orders"]], ["1"])
+                fetcher.fetch_futures_open_orders.assert_not_called()
+                fetcher.fetch_futures_pending_orders.assert_not_called()
+                fetcher.fetch_futures_latest_price.assert_not_called()
 
     def test_fetch_historical_pending_orders_splits_has_more_windows_without_undocumented_page(self) -> None:
         fetcher = aggregator.WeexApiFetcher()
@@ -2211,6 +2777,7 @@ class ApiFetcherTests(unittest.TestCase):
             self.assertEqual(profile_name, "demo")
             self.assertEqual(endpoint_key, "transaction.get_historical_pending_orders")
             self.assertNotIn("page", query)
+            self.assertEqual(query["limit"], 1000)
             queries.append(dict(query))
             span = int(query["endTime"]) - int(query["startTime"])
             return {
@@ -2275,8 +2842,11 @@ class ApiFetcherTests(unittest.TestCase):
 
     def test_fetch_futures_orders_uses_sim_history_for_demo_mode(self) -> None:
         fetcher = aggregator.WeexApiFetcher()
+        client = (object(), mock.Mock(base_url="https://stg-api-contract.weex.tech"))
 
-        with mock.patch.object(fetcher, "_send_contract_request", return_value=[]) as send_mock:
+        with mock.patch.object(fetcher, "_build_contract_client", return_value=client), mock.patch.object(
+            fetcher, "_send_contract_request", return_value=[]
+        ) as send_mock:
             fetcher.fetch_futures_orders(
                 profile_name="demo",
                 trading_mode="demo",
@@ -2296,16 +2866,18 @@ class ApiFetcherTests(unittest.TestCase):
                 "page": 0,
             },
             trading_mode="demo",
+            contract_client=client,
         )
 
     def test_fetch_futures_orders_omits_normal_symbol_for_demo_and_filters_locally(self) -> None:
         fetcher = aggregator.WeexApiFetcher()
+        client = (object(), mock.Mock(base_url="https://stg-api-contract.weex.tech"))
         upstream_rows = [
-            {"orderId": 1, "symbol": "BTCSUSDT"},
-            {"orderId": 2, "symbol": "ETHSUSDT"},
+            {"orderId": 1, "symbol": "BTCUSDT"},
+            {"orderId": 2, "symbol": "ETHUSDT"},
         ]
 
-        with mock.patch.object(
+        with mock.patch.object(fetcher, "_build_contract_client", return_value=client), mock.patch.object(
             fetcher,
             "_send_contract_request",
             return_value=upstream_rows,
@@ -2318,7 +2890,7 @@ class ApiFetcherTests(unittest.TestCase):
                 symbol="BTCUSDT",
             )
 
-        self.assertEqual(payload, [{"orderId": 1, "symbol": "BTCSUSDT"}])
+        self.assertEqual(payload, [{"orderId": 1, "symbol": "BTCUSDT"}])
         send_mock.assert_called_once_with(
             profile_name="demo",
             endpoint_key="sim.transaction.get_order_history",
@@ -2329,7 +2901,28 @@ class ApiFetcherTests(unittest.TestCase):
                 "page": 0,
             },
             trading_mode="demo",
+            contract_client=client,
         )
+
+    def test_official_futures_demo_uses_native_symbol_and_full_100_row_pages(self) -> None:
+        fetcher = aggregator.WeexApiFetcher()
+        client = (object(), mock.Mock(base_url="https://api-sim.weex.com"))
+        records = [{"orderId": i + 1, "symbol": "ENSUSDT"} for i in range(101)]
+        with mock.patch.object(fetcher, "_build_contract_client", return_value=client), mock.patch.object(
+            fetcher, "_send_contract_request", side_effect=[records[:100], records[100:]]
+        ) as send:
+            result = fetcher.fetch_futures_orders(
+                profile_name="demo", trading_mode="demo", start_ms=10, end_ms=20, symbol="ENSUSDT"
+            )
+        self.assertEqual(result, records)
+        self.assertEqual(
+            [item.kwargs["query"] for item in send.call_args_list],
+            [
+                {"startTime": 10, "endTime": 20, "limit": 100, "page": 0, "symbol": "ENSUSDT"},
+                {"startTime": 10, "endTime": 20, "limit": 100, "page": 1, "symbol": "ENSUSDT"},
+            ],
+        )
+        self.assertTrue(all(item.kwargs["contract_client"] == client for item in send.call_args_list))
 
     def test_fetch_spot_balance_uses_spot_account_balance_endpoint(self) -> None:
         fetcher = aggregator.WeexApiFetcher()
@@ -2351,7 +2944,9 @@ class ApiFetcherTests(unittest.TestCase):
         spot_api.DEFAULT_LOCALE = "en-US"
         spot_api.DEFAULT_TIMEOUT = 15
         profile = mock.Mock()
+        profile.profile_id = "profile-staging"
         profile.name = "staging-profile"
+        profile.contract_base_url = ""
         profile.spot_base_url = "https://stg-spotpro-openapi.weex.tech"
         spot_api.resolve_runtime_profile.return_value = profile
         public_client = object()
@@ -2360,7 +2955,7 @@ class ApiFetcherTests(unittest.TestCase):
         with (
             mock.patch.object(fetcher, "_spot_module", return_value=spot_api),
             mock.patch.dict(
-                aggregator.os.environ,
+                os.environ,
                 {"WEEX_SPOT_API_BASE": "", "WEEX_API_BASE": ""},
             ),
         ):
@@ -2382,6 +2977,7 @@ class ApiFetcherTests(unittest.TestCase):
             api_secret=None,
             api_passphrase=None,
             profile_name=None,
+            mcp_read_settings=mock.ANY,
         )
 
     def test_fetch_spot_latest_price_uses_selected_profile_ticker_endpoint(self) -> None:
@@ -2432,6 +3028,42 @@ class ApiFetcherTests(unittest.TestCase):
             public=True,
         )
 
+    def test_fetch_spot_orders_pages_with_the_downstream_limit(self) -> None:
+        fetcher = aggregator.WeexApiFetcher()
+        start = 1710000000000
+        end = start + aggregator.HOUR_MS
+        first = [
+            {
+                "symbol": "BTCUSDT", "orderId": i,
+                "clientOrderId": f"spot-{i}", "time": start + i,
+            }
+            for i in range(1, 201)
+        ]
+        last = dict(first[-1], orderId=201, clientOrderId="spot-201")
+        queries = []
+
+        def send(*, profile_name, endpoint_key, query):
+            self.assertEqual(profile_name, "stg")
+            self.assertEqual(endpoint_key, "spot.order.history_orders")
+            queries.append(query)
+            if query["limit"] > 200:
+                raise aggregator.AggregationInputError("Spot order history: -1140")
+            return {"orders": first if query["page"] == 1 else [last]}
+
+        with mock.patch.object(fetcher, "_send_spot_request", side_effect=send):
+            orders = fetcher.fetch_spot_orders(
+                profile_name="stg", symbol="BTCUSDT", start_ms=start, end_ms=end
+            )
+
+        self.assertEqual(orders, [*first, last])
+        self.assertEqual(
+            queries,
+            [
+                dict(symbol="BTCUSDT", startTime=start, endTime=end, limit=200, page=1),
+                dict(symbol="BTCUSDT", startTime=start, endTime=end, limit=200, page=2),
+            ],
+        )
+
     def test_fetch_spot_orders_retries_with_conservative_limit_after_stg_unknown_error(self) -> None:
         fetcher = aggregator.WeexApiFetcher()
         row = {
@@ -2445,9 +3077,7 @@ class ApiFetcherTests(unittest.TestCase):
             fetcher,
             "_send_spot_request",
             side_effect=[
-                aggregator.AggregationInputError(
-                    "Spot request failed for spot.order.history_orders: {'code': -1000, 'msg': 'An unknown error occurred.'}"
-                ),
+                _spot_failure("spot.order.history_orders", code="-1000", http_status=200),
                 {"items": [row]},
             ],
         ) as send_mock:
@@ -2460,8 +3090,39 @@ class ApiFetcherTests(unittest.TestCase):
 
         self.assertEqual(payload, [row])
         self.assertEqual(send_mock.call_count, 2)
-        self.assertEqual(send_mock.call_args_list[0].kwargs["query"]["limit"], 1000)
+        self.assertEqual(send_mock.call_args_list[0].kwargs["query"]["limit"], 200)
         self.assertEqual(send_mock.call_args_list[1].kwargs["query"]["limit"], 100)
+
+    def test_repeated_spot_history_page_keeps_rows_and_marks_incomplete(self) -> None:
+        fetcher = aggregator.WeexApiFetcher()
+        page = [{"orderId": index, "symbol": "BTCUSDT"} for index in range(1, 201)]
+        with mock.patch.object(fetcher, "_send_spot_request", side_effect=[page, page, []]) as send:
+            payload = fetcher.fetch_spot_orders(
+                profile_name="demo", start_ms=10, end_ms=20, symbol="BTCUSDT",
+            )
+
+        self.assertIsInstance(payload, dict)
+        self.assertEqual(payload["items"], page)
+        self.assertTrue(payload["_meta"]["partial"])
+        self.assertIn("spot_order_history_pagination_not_advanced", payload["_meta"]["degraded_reasons"])
+        self.assertEqual([c.kwargs["query"]["page"] for c in send.call_args_list], [1, 2])
+
+    def test_fetch_spot_history_does_not_retry_rate_limit_or_local_error(self) -> None:
+        for status, error_code in (
+            (429, "upstream_error"), (403, "upstream_error"), (404, "upstream_error"),
+            (405, "upstream_error"), (None, "mcp_contract_mismatch"),
+        ):
+            with self.subTest(status=status, error_code=error_code):
+                fetcher = aggregator.WeexApiFetcher()
+                error = _spot_failure(
+                    "spot.order.history_orders", code="-1000", http_status=status, error_code=error_code,
+                )
+                with mock.patch.object(fetcher, "_send_spot_request", side_effect=error) as send:
+                    with self.assertRaises(aggregator.AggregationInputError):
+                        fetcher.fetch_spot_orders(
+                            profile_name="demo", start_ms=10, end_ms=20, symbol="BTCUSDT",
+                        )
+                send.assert_called_once()
 
     def test_fetch_spot_orders_splits_large_windows_before_requesting_history(self) -> None:
         fetcher = aggregator.WeexApiFetcher()

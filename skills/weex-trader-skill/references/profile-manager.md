@@ -96,9 +96,12 @@ Collect or review the full profile parameter set, not only the minimum credentia
 - `api_secret`: required; WEEX Secret Key used to sign private requests
 - `api_passphrase`: required; WEEX API Passphrase paired with the key and secret
 - description / note: optional metadata for account purpose or permissions
-- `contract_base_url`: optional; leave empty to use `https://api-contract.weex.com`; custom values must be full `https://` URLs on `weex.com`, `*.weex.com`, `weex.tech`, or `*.weex.tech`
 - `spot_base_url`: optional; leave empty to use `https://api-spot.weex.com`; custom values must be full `https://` URLs on `weex.com`, `*.weex.com`, `weex.tech`, or `*.weex.tech`
+- `contract_base_url`: optional live contract address; leave empty to use `https://api-contract.weex.com`; custom values must be full `https://` URLs on `weex.com`, `*.weex.com`, `weex.tech`, or `*.weex.tech`
+- `demo_base_url`: futures demo address used by `--trading-mode demo`. Signed requests can default to `https://api-sim.weex.com` when the profile uses the official production routes; profiles with custom live routes must explicitly save `https://api-sim.weex.com` or `https://stg-api-sim.weex.tech`.
 - whether to set it as default: optional workflow choice; if enabled, later private commands can omit `--profile`
+
+All three address fields are shown together and saved separately. Each profile still holds one set of API credentials. Use a separate profile when environments require different credentials.
 
 ## Typical GUI Tasks
 
@@ -107,15 +110,17 @@ Collect or review the full profile parameter set, not only the minimum credentia
 1. Initialize or unlock the global vault area.
 2. Enter the profile name.
 3. Fill in the API credentials and any optional metadata.
-4. Leave base URLs empty unless you intentionally need an override.
+4. Fill the Spot and Live Contract Base URL fields you need to override. If the profile uses STG or another custom live route, fill the Demo Base URL before running signed demo commands.
 5. Choose whether to make the profile the default.
 6. Save the profile and confirm the credential status is shown as saved.
 
 ### Edit Metadata
 
-1. Select the existing profile.
+1. Unlock the global vault area and select the existing profile.
 2. Change description or base URLs.
 3. Save without replacing secrets unless you actually mean to rotate them.
+
+Previously saved profiles with a standard simulator in `contract_base_url` remain demo only. Their Live Contract field is disabled. The old simulator address appears in the Demo field until you save a new address or clear it. To switch to the official simulator explicitly save `https://api-sim.weex.com`.
 
 ### Rotate Secrets
 
@@ -146,7 +151,7 @@ The GUI keeps the existing `profile_id`, so rename is safer here than in ad hoc 
 
 ## Notes
 
-- private REST commands require a saved profile
+- private MCP-backed commands require a saved profile
 - public commands such as `ticker` and `list-endpoints` do not require a valid default profile
 - on Windows and macOS, the GUI entrypoints must use an explicitly prepared managed CPython 3.12.13 runtime even when the current interpreter can launch Tk; AI should explain the pinned setup and ask for confirmation before running `scripts/weex_gui_bootstrap.py ensure --accept-managed-runtime --pretty`
 - on Windows and macOS, the GUI entrypoints can also auto-detach from non-interactive/tool-managed shells so the UI keeps running after the launcher shell exits without needing an extra Terminal/cmd window in the normal detached-launch path; the detached launcher points the child process at the managed runtime

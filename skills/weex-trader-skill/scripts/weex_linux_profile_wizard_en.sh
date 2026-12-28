@@ -7,6 +7,7 @@ PROFILE_CLI="$SCRIPT_DIR/weex_profiles_en.py"
 VAULT_CLI="$SCRIPT_DIR/weex_vault_en.py"
 MSG_ERROR_PREFIX='Error: '
 MSG_REQUIRED_EMPTY='This field cannot be empty.'
+MSG_INPUT_ENDED='Input ended before profile setup was complete.'
 MSG_YES_NO='Please answer yes or no.'
 MSG_NOT_LINUX='This helper is intended for Linux.'
 MSG_PROFILE_CLI_MISSING="Cannot find $PROFILE_CLI"

@@ -245,7 +245,7 @@ NONE
 - Response Container: `object`
 - Permission: `USER_DATA`
 - Weight(IP): `5`
-- Source: https://www.weex.com/api-doc/contract/Account_API/GetCommissionRate
+- Source: https://www.weex.com/api-doc/products/futures/Account_API/GetCommissionRate
 
 ### Request Parameters
 
@@ -258,8 +258,10 @@ NONE
 | Name | Type | Description |
 |---|---|---|
 | `symbol` | `String` | Trading pair |
-| `makerCommissionRate` | `String` | Maker fee rate e.g. 0.0002 means 0.02% |
-| `takerCommissionRate` | `String` | Taker fee rate e.g. 0.0004 means 0.04% |
+| `makerCommissionRate` | `String` | Maker commission rate for orders manually placed by the current user. |
+| `takerCommissionRate` | `String` | Taker commission rate for orders manually placed by the current user. |
+| `apiMakerCommissionRate` | `String` | Maker commission rate for orders placed via API by the current user. |
+| `apiTakerCommissionRate` | `String` | Taker commission rate for orders placed via API by the current user. |
 
 ## account.get_contract_bills — Get Account Income (USER_DATA)
 
@@ -1401,14 +1403,14 @@ NONE
 - Response Container: `array`
 - Permission: `USER_DATA`
 - Weight(IP): `10`
-- Source: https://www.weex.com/api-doc/contract/Transaction_API/GetOrderHistory
+- Source: https://www.weex.com/api-doc/products/futures/Transaction_API/GetOrderHistory
 
 ### Request Parameters
 
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `symbol` | `String` | `No` | Filter by trading pair. |
-| `limit` | `Integer` | `No` | Number of records per page, 1-1000. Default 500. |
+| `limit` | `Integer` | `No` | Number of records per page, 1-100. Default 100. |
 | `startTime` | `Long` | `No` | Start time (ms). Must be less than or equal to endTime . |
 | `endTime` | `Long` | `No` | End time (ms). Must be within 90 days of startTime . |
 | `page` | `Integer` | `No` | Page index starting from 0. Default 0. |
@@ -1675,8 +1677,8 @@ NONE
 | `clientAlgoId` | `String` | `Yes` | Client-defined identifier (1-36 characters, pattern ^[\\.A-Z\:/a-z0-9_-]{1,36}$ ). |
 | `planType` | `String` | `Yes` | Plan type. Values: TAKE_PROFIT , STOP_LOSS . |
 | `triggerPrice` | `String` | `Yes` | Trigger price (> 0). |
-| `executePrice` | `String` | `Conditional` | Execution price. Set to 0 or omit for market execution. Copy-trading API keys only support market close, so this field must be 0 or omitted. |
-| `quantity` | `String` | `No` | Quantity to execute. Set to 0 or omit to set TP/SL for the full position. Copy-trading API keys must close the full position, so this field must be 0 or omitted. |
+| `executePrice` | `String` | `Conditional` | Set to 0 or omit for market execution. A positive limit price requires a positive `quantity` and a regular API key. |
+| `quantity` | `String` | `No` | Set to 0 or omit for full-position TP/SL, which requires market execution on all accounts. Copy-trading API keys require the full position. |
 | `positionSide` | `String` | `Yes` | Position side ( LONG , SHORT ). |
 | `triggerPriceType` | `String` | `No` | Trigger source. CONTRACT_PRICE or MARK_PRICE . Default CONTRACT_PRICE . |
 

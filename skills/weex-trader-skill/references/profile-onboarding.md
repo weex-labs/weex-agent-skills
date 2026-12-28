@@ -140,7 +140,8 @@ Important:
 Use `profile_id` when the target may be ambiguous. Treat it as the stable account identity.
 
 - `list/show`: use `scripts/weex_profiles_zh.py list --pretty` / `show --profile <name-or-id> --pretty`, or the English variants.
-- `edit description` or `edit base URLs`: on Windows/macOS prefer the GUI for interactive editing; otherwise use `save --profile <existing-name> ...`.
+- `edit description` or `edit base URLs`: unlock the vault first. On Windows/macOS prefer the GUI for interactive editing; otherwise use `save --profile <existing-name> ...` without credential flags to keep the saved keys.
+- `edit futures demo URL`: use `save --profile <existing-name> --demo-base-url https://stg-api-sim.weex.tech` for STG or `--demo-base-url https://api-sim.weex.com` for the official simulator. Omit the flag to keep the saved value, or pass `--demo-base-url ""` to clear it. A profile with custom live routes needs an explicit demo URL for signed demo commands.
 - `rotate secrets`: use `save --profile <existing-name> --prompt-secrets` for interactive terminals, or `--secrets-stdin-json` / `--api-key-env` / `--api-secret-env` / `--api-passphrase-env` for automation.
 - `rename account`: prefer the GUI on Windows/macOS because it preserves the existing `profile_id`.
 - `delete account`: use `delete --profile <name-or-id>`.

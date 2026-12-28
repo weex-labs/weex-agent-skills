@@ -32,15 +32,21 @@ class FakeVar:
 class FakeBoolVar(FakeVar):
     def __init__(self, value: bool = False) -> None:
         super().__init__(value)
-        self.callbacks: list[object] = []
+        self.callbacks: dict[str, object] = {}
+        self.next_trace = 0
 
     def trace_add(self, _mode: str, callback: object) -> str:
-        self.callbacks.append(callback)
-        return f"trace-{len(self.callbacks)}"
+        self.next_trace += 1
+        token = f"trace-{self.next_trace}"
+        self.callbacks[token] = callback
+        return token
+
+    def trace_remove(self, _mode: str, token: str) -> None:
+        del self.callbacks[token]
 
     def set(self, value: object) -> None:
         super().set(value)
-        for callback in list(self.callbacks):
+        for callback in list(self.callbacks.values()):
             callback()
 
 
@@ -365,14 +371,23 @@ class ProfileManagerLayoutTests(unittest.TestCase):
                 self.master = master
                 self.kwargs = dict(kwargs)
                 self.bindings: dict[str, object] = {}
+                self.destroyed = False
 
             def bind(self, sequence: str, callback: object) -> None:
                 self.bindings[sequence] = callback
 
             def configure(self, **kwargs) -> None:
+                if self.destroyed:
+                    raise RuntimeError("cannot configure a destroyed widget")
                 self.kwargs.update(kwargs)
 
             config = configure
+
+            def destroy(self) -> None:
+                self.destroyed = True
+                callback = self.bindings.get("<Destroy>")
+                if callback is not None:
+                    callback(types.SimpleNamespace(widget=self))
 
             def cget(self, key: str) -> object:
                 return self.kwargs.get(key)
@@ -421,6 +436,17 @@ class ProfileManagerLayoutTests(unittest.TestCase):
             self.assertEqual(checkbox.widget.bindings["<KeyPress-space>"](object()), "break")
             self.assertEqual(checkbox.widget.bindings["<KeyRelease-space>"](object()), "break")
             self.assertFalse(variable.get())
+
+            checkbox.widget.destroy()
+            checkbox = app.ActionCheckbox(
+                FakeWidget(bg="white"),
+                text="Default profile",
+                variable=variable,
+                font=object(),
+            )
+            variable.set(True)
+            self.assertEqual(checkbox._box.cget("text"), "✓")
+            variable.set(False)
 
             checkbox.configure(state=fake_tk.DISABLED)
             self.assertEqual(checkbox._box.cget("bg"), app.PALETTE["checkbox_disabled_bg"])
@@ -554,8 +580,184 @@ class ProfileManagerLayoutTests(unittest.TestCase):
             parent=profile_app.root,
         )
 
+    def _init_demo_fields(self, profile_app, *, url="") -> None:
+        profile_app.demo_base_url_var = FakeVar(url)
+        profile_app.contract_base_url_entry = None
+        profile_app.legacy_demo_route_hint = None
+        profile_app._legacy_demo_contract_base_url = ""
+
+    def _make_demo_editor(self, url: str):
+        profile_app = app.ProfileManagerApp.__new__(app.ProfileManagerApp)
+        profile_app.profile_actions_enabled = True
+        profile_app.root = object()
+        profile_app.language = "zh"
+        profile_app.texts = app.TEXTS["zh"]
+        profile_app.current_profile_id = None
+        profile_app.name_var = FakeVar("demo")
+        profile_app.description_text = FakeEditableText("")
+        profile_app.contract_base_url_var = FakeVar("https://api-contract.weex.com")
+        profile_app.spot_base_url_var = FakeVar("https://api-spot.weex.com")
+        self._init_demo_fields(profile_app, url=url)
+        profile_app.contract_base_url_entry = mock.Mock()
+        profile_app.legacy_demo_route_hint = mock.Mock()
+        profile_app.api_key_var = FakeVar("demo-key")
+        profile_app.api_secret_var = FakeVar("demo-secret")
+        profile_app.api_passphrase_var = FakeVar("demo-passphrase")
+        profile_app.default_var = FakeBoolVar()
+        profile_app.editor_context_var = FakeVar()
+        profile_app.credential_status_var = FakeVar()
+        profile_app.refresh_profiles = mock.Mock()
+        profile_app._refresh_agent_cache = mock.Mock()
+        profile_app._set_mode_badge = mock.Mock()
+        profile_app._set_credential_badge = mock.Mock()
+        profile_app._update_profile_credential_status = mock.Mock(return_value=True)
+        return profile_app
+
+    def test_endpoint_layout_shows_three_independent_address_rows(self) -> None:
+        editor = self._make_demo_editor("")
+        form = mock.Mock()
+        form.grid_slaves.return_value = [editor.contract_base_url_entry]
+        editor._build_section_shell = mock.Mock(return_value=form)
+        editor._add_compact_entry_row = mock.Mock(side_effect=lambda _form, row, *_args: row + 1)
+        editor._create_checkbox = mock.Mock()
+        with mock.patch.object(app, "tk", types.SimpleNamespace(
+            Frame=mock.Mock(), Label=mock.Mock(), W="w", EW="ew", NORMAL="normal", DISABLED="disabled",
+        )):
+            editor._build_endpoint_section(object(), 1, 0)
+        rows = editor._add_compact_entry_row.call_args_list
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({row.args[3] for row in rows}, {
+            editor.spot_base_url_var, editor.contract_base_url_var, editor.demo_base_url_var,
+        })
+        self.assertTrue(all(row.args[0] is form for row in rows))
+        editor._create_checkbox.assert_not_called()
+
+    def test_profile_saves_three_independent_routes_and_keeps_demo_default_empty(self) -> None:
+        for input_url, expected in (
+            ("", ""),
+            ("https://stg-api-sim.weex.tech:443", "https://stg-api-sim.weex.tech"),
+        ):
+            with self.subTest(input_url=input_url):
+                editor = self._make_demo_editor(input_url)
+                editor.contract_base_url_var.set("https://contract.weex.tech")
+                editor.spot_base_url_var.set("https://spot.weex.tech")
+                saved = types.SimpleNamespace(
+                    profile_id="new-demo", name="demo", api_key_hint="**demo",
+                    contract_base_url="https://contract.weex.tech", spot_base_url="https://spot.weex.tech",
+                    demo_base_url=expected,
+                )
+                with mock.patch.multiple(
+                    app, tk=types.SimpleNamespace(END="end", NORMAL="normal", DISABLED="disabled"), messagebox=mock.Mock(),
+                    upsert_profile=mock.Mock(return_value=saved),
+                    list_profiles=mock.Mock(return_value=[]), get_default_profile_id=mock.Mock(return_value=None),
+                ):
+                    editor.save_profile()
+                    fields = app.upsert_profile.call_args.kwargs
+                    self.assertEqual(fields["contract_base_url"], "https://contract.weex.tech")
+                    self.assertEqual(fields["spot_base_url"], "https://spot.weex.tech")
+                    self.assertEqual(fields.get("demo_base_url"), expected)
+
+    def test_demo_profile_rejects_unsupported_origin_before_saving(self) -> None:
+        editor = self._make_demo_editor("https://api-contract.weex.com")
+        with mock.patch.multiple(
+            app, tk=types.SimpleNamespace(END="end"), messagebox=mock.Mock(),
+            upsert_profile=mock.Mock(), list_profiles=mock.Mock(return_value=[]),
+            get_default_profile_id=mock.Mock(return_value=None),
+        ):
+            editor.save_profile()
+            app.upsert_profile.assert_not_called()
+            self.assertIn("模拟盘 Base URL", app.messagebox.showerror.call_args.args[1])
+
+    def test_new_profile_cannot_overwrite_demo_configuration_by_name(self) -> None:
+        for entered_demo, stored_demo, stored_contract in (
+            ("https://stg-api-sim.weex.tech", None, ""),
+            ("", "https://stg-api-sim.weex.tech", ""),
+            ("", None, "https://stg-api-sim.weex.tech"),
+        ):
+            with self.subTest(entered_demo=entered_demo, stored_demo=stored_demo, stored_contract=stored_contract):
+                editor = self._make_demo_editor(entered_demo)
+                existing = types.SimpleNamespace(
+                    profile_id="existing", name="demo", demo_base_url=stored_demo, contract_base_url=stored_contract,
+                )
+                with mock.patch.multiple(
+                    app, tk=types.SimpleNamespace(END="end", NORMAL="normal", DISABLED="disabled"), messagebox=mock.Mock(),
+                    upsert_profile=mock.Mock(return_value=types.SimpleNamespace(
+                        profile_id="wrong", name="demo", api_key_hint="***demo", contract_base_url="",
+                        spot_base_url="", demo_base_url="",
+                    )), list_profiles=mock.Mock(return_value=[existing]),
+                    get_default_profile_id=mock.Mock(return_value=None),
+                ):
+                    editor.save_profile()
+                    app.upsert_profile.assert_not_called()
+                    app.messagebox.showerror.assert_called_once()
+
+    def test_live_contract_field_rejects_a_standard_simulator_address(self) -> None:
+        editor = self._make_demo_editor("")
+        editor.contract_base_url_var.set("https://stg-api-sim.weex.tech:443")
+        saved = types.SimpleNamespace(profile_id="new-demo", name="demo", api_key_hint="**demo")
+        with mock.patch.multiple(
+            app, tk=types.SimpleNamespace(END="end", NORMAL="normal", DISABLED="disabled"), messagebox=mock.Mock(),
+            upsert_profile=mock.Mock(return_value=saved), list_profiles=mock.Mock(return_value=[]),
+            get_default_profile_id=mock.Mock(return_value=None),
+        ):
+            editor.save_profile()
+            app.upsert_profile.assert_not_called()
+            self.assertIn("模拟盘 Base URL", app.messagebox.showerror.call_args.args[1])
+
+    def test_legacy_demo_contract_stays_locked_and_survives_a_cleared_demo_field(self) -> None:
+        editor = self._make_demo_editor("")
+        editor.profile_listbox = FakeListboxSelection((0,))
+        editor.profile_rows = {0: "demo-id"}
+        existing = types.SimpleNamespace(
+            profile_id="demo-id", name="demo", description="", api_key_hint="***demo",
+            contract_base_url="https://stg-api-sim.weex.tech", spot_base_url="",
+        )
+        saved = types.SimpleNamespace(**vars(existing), demo_base_url="")
+        with mock.patch.multiple(
+            app, tk=types.SimpleNamespace(END="end", NORMAL="normal", DISABLED="disabled"),
+            messagebox=mock.Mock(), get_profile_by_id=mock.Mock(return_value=existing),
+            upsert_profile=mock.Mock(return_value=saved), get_default_profile_id=mock.Mock(return_value=None),
+        ):
+            editor.on_select_profile(None)
+            self.assertEqual(editor.demo_base_url_var.get(), "https://stg-api-sim.weex.tech")
+            self.assertEqual(editor.contract_base_url_var.get(), "")
+            editor.contract_base_url_entry.configure.assert_called_once_with(state="disabled")
+            editor.demo_base_url_var.set("")
+            editor.save_profile()
+            fields = app.upsert_profile.call_args.kwargs
+            self.assertEqual(fields["contract_base_url"], existing.contract_base_url)
+            self.assertEqual(fields.get("demo_base_url"), "")
+            self.assertEqual(editor.demo_base_url_var.get(), "")
+
+    def test_selecting_normal_profile_restores_three_saved_addresses_after_a_legacy_profile(self) -> None:
+        editor = self._make_demo_editor("")
+        editor.profile_listbox = FakeListboxSelection((0,))
+        editor.profile_rows = {0: "legacy", 1: "normal"}
+        shared = {"description": "", "api_key_hint": "***demo", "spot_base_url": "https://spot.weex.tech"}
+        legacy = types.SimpleNamespace(
+            profile_id="legacy", name="demo", contract_base_url="https://stg-api-sim.weex.tech:8443", **shared,
+        )
+        normal = types.SimpleNamespace(
+            profile_id="normal", name="main", contract_base_url="https://contract.weex.tech",
+            demo_base_url="https://api-sim.weex.com", **shared,
+        )
+        with mock.patch.multiple(
+            app, tk=types.SimpleNamespace(END="end", NORMAL="normal", DISABLED="disabled"),
+            get_profile_by_id=mock.Mock(side_effect=[legacy, normal]), get_default_profile_id=mock.Mock(return_value=None),
+        ):
+            editor.on_select_profile(None)
+            editor.profile_listbox.selection = (1,)
+            editor.on_select_profile(None)
+        self.assertEqual(editor.contract_base_url_var.get(), "https://contract.weex.tech")
+        self.assertEqual(editor.spot_base_url_var.get(), "https://spot.weex.tech")
+        self.assertEqual(editor.demo_base_url_var.get(), "https://api-sim.weex.com")
+        self.assertEqual(editor.contract_base_url_entry.configure.call_args_list, [
+            mock.call(state="disabled"), mock.call(state="normal"),
+        ])
+
     def test_save_profile_refreshes_agent_cache_after_success(self) -> None:
         profile_app = app.ProfileManagerApp.__new__(app.ProfileManagerApp)
+        self._init_demo_fields(profile_app)
         profile_app.profile_actions_enabled = True
         profile_app.root = object()
         profile_app.language = "en"
@@ -578,7 +780,7 @@ class ProfileManagerLayoutTests(unittest.TestCase):
         profile = types.SimpleNamespace(profile_id="profile-main", name="main", api_key_hint="***1234")
 
         with mock.patch.object(app, "tk", types.SimpleNamespace(END="end")):
-            with mock.patch.object(app, "upsert_profile", return_value=profile):
+            with mock.patch.object(app, "upsert_profile", return_value=profile), mock.patch.object(app, "list_profiles", return_value=[]):
                 with mock.patch.object(app, "set_default_profile") as set_default_mock:
                     with mock.patch.object(app, "messagebox", types.SimpleNamespace(showwarning=mock.Mock(), showerror=mock.Mock(), showinfo=mock.Mock())):
                         with mock.patch.object(app, "refresh_agent_records") as refresh_agent_records_mock:
@@ -589,6 +791,7 @@ class ProfileManagerLayoutTests(unittest.TestCase):
 
     def test_save_profile_shows_zh_error_for_invalid_base_url_without_saving(self) -> None:
         profile_app = app.ProfileManagerApp.__new__(app.ProfileManagerApp)
+        self._init_demo_fields(profile_app)
         profile_app.profile_actions_enabled = True
         profile_app.root = object()
         profile_app.language = "zh"
@@ -634,6 +837,7 @@ class ProfileManagerLayoutTests(unittest.TestCase):
 
     def test_save_profile_preserves_form_values_when_store_rejects_save(self) -> None:
         profile_app = app.ProfileManagerApp.__new__(app.ProfileManagerApp)
+        self._init_demo_fields(profile_app)
         profile_app.profile_actions_enabled = True
         profile_app.root = object()
         profile_app.language = "en"
@@ -661,7 +865,10 @@ class ProfileManagerLayoutTests(unittest.TestCase):
 
         with mock.patch.object(app, "tk", types.SimpleNamespace(END="end")):
             with mock.patch.object(app, "messagebox", fake_messagebox):
-                with mock.patch.object(app, "upsert_profile", side_effect=app.ProfileError("storage failed")):
+                with (
+                    mock.patch.object(app, "upsert_profile", side_effect=app.ProfileError("storage failed")),
+                    mock.patch.object(app, "list_profiles", return_value=[]),
+                ):
                     profile_app.save_profile()
 
         fake_messagebox.showerror.assert_called_once_with("Save failed", "storage failed", parent=profile_app.root)
@@ -676,6 +883,7 @@ class ProfileManagerLayoutTests(unittest.TestCase):
 
     def test_existing_profile_secret_placeholders_are_not_saved_as_credentials(self) -> None:
         profile_app = app.ProfileManagerApp.__new__(app.ProfileManagerApp)
+        self._init_demo_fields(profile_app)
         profile_app.profile_actions_enabled = True
         profile_app.root = object()
         profile_app.language = "en"

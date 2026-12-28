@@ -373,6 +373,10 @@ def analyze_order_risk(payload: Any) -> dict[str, Any]:
     constraints = list(payload.get("constraints") or [])
     partial = bool(payload.get("partial"))
     market = str(_pick(order_preview, "market") or "").lower()
+    protection_unavailable = market == "futures" and "futures_order_history_rate_limited" in degraded_reasons
+    if protection_unavailable:
+        partial = True
+        _merge_degraded_reason(degraded_reasons, "futures_tp_sl_state_unavailable")
 
     if not order_preview:
         partial = True
@@ -393,7 +397,7 @@ def analyze_order_risk(payload: Any) -> dict[str, Any]:
     hedged_symbols = _build_hedged_symbols(positions, market=market) if market == "futures" else set()
 
     protection_state = None
-    if market == "futures":
+    if market == "futures" and not protection_unavailable:
         protection_state = _bucket_protection_state(
             market=market,
             target=_position_protection_key(order_preview, market=market),
@@ -423,7 +427,7 @@ def analyze_order_risk(payload: Any) -> dict[str, Any]:
                 suggestion="Provide order_preview and account_snapshot before treating this risk review as complete.",
             )
         )
-    if market == "futures" and (not tp_ok or not sl_ok):
+    if market == "futures" and not protection_unavailable and (not tp_ok or not sl_ok):
         alerts.append(
             _build_alert(
                 alert_type="missing_tp_sl",
@@ -546,6 +550,10 @@ def analyze_account_risk(payload: Any) -> dict[str, Any]:
     constraints = list(payload.get("constraints") or [])
     partial = bool(payload.get("partial"))
     market = str(payload.get("market") or "")
+    protection_unavailable = market == "futures" and "futures_order_history_rate_limited" in degraded_reasons
+    if protection_unavailable:
+        partial = True
+        _merge_degraded_reason(degraded_reasons, "futures_tp_sl_state_unavailable")
     skip_low_free_balance = market == "spot" and "spot_equity_estimate_partial" in degraded_reasons
 
     equity = _to_decimal(_pick(account_snapshot, "equity", "balance"))
@@ -608,7 +616,7 @@ def analyze_account_risk(payload: Any) -> dict[str, Any]:
             )
         )
 
-    if market == "futures" and positions:
+    if market == "futures" and positions and not protection_unavailable:
         hedged_symbols = _build_hedged_symbols(positions, market=market)
         protected_symbols = {
             str(_pick(item, "symbol") or "").upper()

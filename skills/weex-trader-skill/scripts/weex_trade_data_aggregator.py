@@ -6,11 +6,14 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
 
+from weex_mcp_gateway import LocalMcpGateway
+from weex_url_policy import FUTURES_DEMO_API_ORIGINS
+from weex_mcp_read_compat import McpReadCompatibilityError, McpReadFacade, resolve_local_mcp_read_settings
 from weex_profile_language import resolve_language
 
 
@@ -22,16 +25,25 @@ REPLAY_PERIODS = ("7d", "30d", "90d")
 PROFILE_PERIODS = ("30d", "90d", "180d", "360d")
 COLLECTION_PERIODS = REPLAY_PERIODS + ("180d", "360d")
 MAX_FUTURES_WINDOW_DAYS = 90
+PROFILE_FUTURES_HISTORY_WINDOW_DAYS = 7
 MAX_FUTURES_FILLS_WINDOW_DAYS = 7
 MAX_BILLS_WINDOW_DAYS = 100
 MIN_SPLIT_WINDOW_MS = HOUR_MS
 POSITION_EPSILON = 0.00000001
-FUTURES_ORDER_LIMIT = 1000
+FUTURES_ORDER_LIMIT = 100
+FUTURES_ORDER_HISTORY_MAX_REQUESTS = 96
+_FUTURES_HISTORY_RATE_LIMITED = "futures_order_history_rate_limited"
+_FUTURES_HISTORY_RATE_LIMIT_CONSTRAINT = {
+    "code": _FUTURES_HISTORY_RATE_LIMITED,
+    "message": "Collection stopped at the Futures order history rate limit. Empty unqueried sources indicate missing data, not confirmed absence.",
+}
+FUTURES_LEGACY_DEMO_ORDER_LIMIT = 1000
+FUTURES_HISTORICAL_PENDING_LIMIT = 1000
 FUTURES_FILL_LIMIT = 100
 FUTURES_BILL_LIMIT = 100
 FUTURES_OPEN_ORDER_LIMIT = 100
 FUTURES_PENDING_LIMIT = 100
-SPOT_ORDER_LIMIT = 1000
+SPOT_ORDER_LIMIT = 200  # Maximum for Spot /api/v3/allOrders.
 SPOT_ORDER_SAFE_LIMIT = 100
 MAX_SPOT_HISTORY_WINDOW_DAYS = 90
 SPOT_FILL_LIMIT = 100
@@ -67,6 +79,59 @@ FUTURES_EXCLUDED_BILL_TYPES = {
 
 class AggregationInputError(ValueError):
     """Raised when the requested aggregation shape is not supported."""
+
+
+class _BoundAccountError(AggregationInputError):
+    pass
+
+
+class _SpotReadError(AggregationInputError):
+    def __init__(self, endpoint: str, response: dict[str, Any]) -> None:
+        error = response.get("error")
+        error = error if isinstance(error, dict) else {}
+        details = error.get("details")
+        details = details if isinstance(details, dict) else {}
+        self.endpoint = endpoint
+        self.code = error.get("code")
+        upstream_code = details.get("upstream_code")
+        self.upstream_code = str(upstream_code) if type(upstream_code) in (str, int) else None
+        self.http_statuses = {
+            status for status in (response.get("status"), details.get("http_status"))
+            if type(status) is int
+        }
+        super().__init__(f"Spot request failed for {endpoint}: {response.get('error')}")
+
+
+class _ContractOrderHistoryError(AggregationInputError):
+    def __init__(self, endpoint: str, response: dict[str, Any]) -> None:
+        error = response.get("error")
+        error = error if isinstance(error, dict) else {}
+        details = error.get("details")
+        details = details if isinstance(details, dict) else {}
+        self.code = self._safe_code(error.get("code"))
+        self.upstream_code = self._safe_code(details.get("upstream_code"))
+        self.reason = self._safe_code(details.get("reason"))
+        self.http_statuses = {
+            status for status in (response.get("status"), details.get("http_status"))
+            if type(status) is int and 100 <= status <= 599
+        }
+        message = error.get("message")
+        self.range_rejected = self.code == "invalid_arguments" and isinstance(message, str) and re.fullmatch(
+            r"start_time and end_time must span no more than [0-9]+ milliseconds\.", message,
+        ) is not None
+        diagnostics = {
+            key: value for key, value in (
+                ("code", self.code), ("upstream_code", self.upstream_code), ("reason", self.reason),
+                ("http_status", min(self.http_statuses) if len(self.http_statuses) == 1 else None),
+            ) if value is not None
+        }
+        super().__init__(f"Contract request failed for {endpoint}: {diagnostics}")
+
+    @staticmethod
+    def _safe_code(value: Any) -> str | None:
+        if type(value) in (str, int) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", str(value)):
+            return str(value)
+        return None
 
 
 @dataclass(frozen=True)
@@ -159,8 +224,10 @@ def _normalize_demo_symbol_for_display(raw: Any) -> str:
     return symbol or "UNKNOWN"
 
 
-def _normalize_symbol_for_trading_mode(raw: Any, trading_mode: str) -> str:
-    if _normalize_trading_mode(trading_mode) == "demo":
+def _normalize_symbol_for_trading_mode(
+    raw: Any, trading_mode: str, *, canonical_symbols: bool = False,
+) -> str:
+    if _normalize_trading_mode(trading_mode) == "demo" and not canonical_symbols:
         return _normalize_demo_symbol_for_display(raw)
     return str(raw or "UNKNOWN")
 
@@ -287,55 +354,66 @@ def _merge_constraints(target: list[dict[str, Any]], constraints: list[dict[str,
         target.append({"code": code, "message": message})
 
 
-def _should_retry_spot_history_orders_with_safe_limit(error: Exception, *, limit: int) -> bool:
-    if limit <= SPOT_ORDER_SAFE_LIMIT:
-        return False
-    message = str(error).lower()
+def _is_spot_upstream_error(error: Exception, endpoint: str) -> bool:
     return (
-        "spot.order.history_orders" in message
-        and ("unknown error occurred" in message or "'code': -1000" in message or '"code": -1000' in message)
+        isinstance(error, _SpotReadError)
+        and error.endpoint == endpoint
+        and error.code == "upstream_error"
+        and error.http_statuses <= {200, 400, 429}
+    )
+
+
+def _should_retry_spot_history_orders_with_safe_limit(error: Exception, *, limit: int) -> bool:
+    return (
+        limit == SPOT_ORDER_LIMIT
+        and isinstance(error, _SpotReadError)
+        and _is_spot_upstream_error(error, "spot.order.history_orders")
+        and error.upstream_code == "-1000"
+        and 429 not in error.http_statuses
     )
 
 
 def _should_degrade_spot_balance_error(error: Exception) -> bool:
-    message = str(error).lower()
     return (
-        "spot.account.get_account_balance" in message
-        and ("unknown error occurred" in message or "'code': -1000" in message or '"code": -1000' in message)
+        isinstance(error, _SpotReadError)
+        and _is_spot_upstream_error(error, "spot.account.get_account_balance")
+        and error.upstream_code == "-1000"
+        and 429 not in error.http_statuses
     )
 
 
 def _should_degrade_spot_kline_error(error: Exception) -> bool:
-    message = str(error).lower()
     return (
-        "spot.market.get_k_line_data" in message
-        and (
-            "rate limit exceeded" in message
-            or "'code': 429" in message
-            or '"code": 429' in message
-            or "unknown error occurred" in message
-            or "'code': -1000" in message
-            or '"code": -1000' in message
-        )
+        isinstance(error, _SpotReadError)
+        and _is_spot_upstream_error(error, "spot.market.get_k_line_data")
+        and (429 in error.http_statuses or error.upstream_code in {"429", "-1000"})
     )
 
 
 def _should_degrade_spot_bills_error(error: Exception) -> bool:
-    message = str(error).lower()
     return (
-        "spot.account.get_bill_records" in message
-        and (
-            "too many high-frequency order requests" in message
-            or "'code': -1059" in message
-            or '"code": -1059' in message
-            or "unknown error occurred" in message
-            or "'code': -1000" in message
-            or '"code": -1000' in message
-            or "rate limit exceeded" in message
-            or "'code': 429" in message
-            or '"code": 429' in message
-        )
+        isinstance(error, _SpotReadError)
+        and _is_spot_upstream_error(error, "spot.account.get_bill_records")
+        and (429 in error.http_statuses or error.upstream_code in {"429", "-1000", "-1059"})
     )
+
+
+def _futures_history_recovery_reason(error: _ContractOrderHistoryError) -> str | None:
+    statuses, upstream_code = error.http_statuses, error.upstream_code
+    if error.code == "upstream_error":
+        if (
+            (statuses == {429} and upstream_code in {None, "429", "http_429", "upstream_rejected", "-1000"})
+            or (statuses <= {200, 400, 429} and upstream_code in {"429", "http_429"})
+        ):
+            return _FUTURES_HISTORY_RATE_LIMITED
+        if (
+            (not statuses and upstream_code is None and error.reason == "TimeoutError")
+            or (statuses in ({408}, {504}) and upstream_code in {None, "http_408", "http_504"})
+        ):
+            return "futures_order_history_recovery_timeout"
+    if error.range_rejected and not statuses and upstream_code is None:
+        return "futures_order_history_recovery_time_range"
+    return None
 
 
 def _sample_quality(closed_trade_count: int) -> str:
@@ -374,28 +452,14 @@ def _classify_bill_adjustment(bill: dict[str, Any]) -> str:
     return "unknown"
 
 
-def _summarize_bill_adjustments(rows: list[dict[str, Any]], *, fallback_market: str) -> dict[str, Any]:
-    adjustment_total = 0.0
-    adjustment_count = 0
-    unclassified_types: set[str] = set()
-
+def _unclassified_nonzero_bill_types(rows: list[dict[str, Any]], *, fallback_market: str) -> list[str]:
+    unclassified: set[str] = set()
     for row in rows:
         bill = _normalize_bill_entry(row, fallback_market=fallback_market)
         amount = _to_float(bill.get("amount"))
-        if amount in (None, 0.0):
-            continue
-        classification = _classify_bill_adjustment(bill)
-        if classification == "include":
-            adjustment_total += amount or 0.0
-            adjustment_count += 1
-        elif classification == "unknown":
-            unclassified_types.add(str(bill.get("type") or "unknown"))
-
-    return {
-        "bill_adjustment_total": round(adjustment_total, 8),
-        "bill_adjustment_count": adjustment_count,
-        "unclassified_bill_types": sorted(unclassified_types),
-    }
+        if amount not in (None, 0.0) and _classify_bill_adjustment(bill) == "unknown":
+            unclassified.add(str(bill.get("type") or "unknown"))
+    return sorted(unclassified)
 
 
 def _normalize_trade_position_side(raw_position_side: Any, *, market: str, fallback_side: Any = None) -> str | None:
@@ -528,7 +592,7 @@ def _matching_working_order_quantity(
 def _collect_closed_episode_stats(
     fills: list[dict[str, Any]],
     orders: list[dict[str, Any]],
-) -> list[dict[str, float | int | None]]:
+) -> list[dict[str, Any]]:
     orders_by_id = {
         str(order.get("order_id") or ""): order
         for order in orders
@@ -538,8 +602,8 @@ def _collect_closed_episode_stats(
         fills,
         key=lambda item: (int(item.get("time") or 0), str(item.get("order_id") or "")),
     )
-    active_episodes: dict[tuple[str, str, str, str, str], dict[str, float | int | None]] = {}
-    closed_episodes: list[dict[str, float | int | None]] = []
+    active_episodes: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+    closed_episodes: list[dict[str, Any]] = []
 
     for fill in sorted_fills:
         order = orders_by_id.get(str(fill.get("order_id") or ""), {})
@@ -547,65 +611,44 @@ def _collect_closed_episode_stats(
         key = _trade_count_key(fill, order, market=market)
         action = _infer_fill_action(fill, order, market=market)
         quantity = abs(_to_float(fill.get("quantity")) or 0.0)
-        fill_time = _safe_int(fill.get("time"))
-        raw_realized_pnl = _to_float(fill.get("realized_pnl"))
-        raw_fee = _to_float(fill.get("fee"))
-        realized_pnl = raw_realized_pnl or 0.0
-        fee = abs(raw_fee or 0.0)
         if quantity <= POSITION_EPSILON:
             continue
-
+        fill_time = _safe_int(fill.get("time"))
         episode = active_episodes.get(key)
+        if episode is None:
+            if action != "entry":
+                continue
+            episode = {"open_time": fill_time, "open_quantity": 0.0, "pnl_complete": True, "assets": set()}
+            active_episodes[key] = episode
+
+        for amount_key, asset_key in (("realized_pnl", "realized_pnl_asset"), ("fee", "commission_asset")):
+            amount = _to_float(fill.get(amount_key))
+            if amount is None or not math.isfinite(amount):
+                if amount_key == "fee" or action == "exit":
+                    episode["pnl_complete"] = False
+            elif amount != 0:
+                asset = _fill_asset(fill.get(asset_key))
+                if asset is None:
+                    episode["pnl_complete"] = False
+                else:
+                    episode["assets"].add(asset)
+
         if action == "entry":
-            if episode is None or (episode.get("open_quantity") or 0.0) <= POSITION_EPSILON:
-                episode = {
-                    "open_time": fill_time,
-                    "open_quantity": 0.0,
-                    "realized_pnl": 0.0,
-                    "fees": 0.0,
-                    "realized_pnl_complete": True,
-                    "fee_complete": True,
-                }
-                active_episodes[key] = episode
-            if raw_fee is None:
-                episode["fee_complete"] = False
-            episode["open_quantity"] = float((episode.get("open_quantity") or 0.0) + quantity)
+            episode["open_quantity"] += quantity
             if episode.get("open_time") is None:
                 episode["open_time"] = fill_time
-            episode["realized_pnl"] = float((episode.get("realized_pnl") or 0.0) + realized_pnl)
-            episode["fees"] = float((episode.get("fees") or 0.0) + fee)
             continue
 
-        if episode is None:
-            continue
-
-        if raw_realized_pnl is None:
-            episode["realized_pnl_complete"] = False
-        if raw_fee is None:
-            episode["fee_complete"] = False
-        episode["realized_pnl"] = float((episode.get("realized_pnl") or 0.0) + realized_pnl)
-        episode["fees"] = float((episode.get("fees") or 0.0) + fee)
-        remaining_quantity = max(0.0, float(episode.get("open_quantity") or 0.0) - quantity)
-        episode["open_quantity"] = remaining_quantity
-        if remaining_quantity <= POSITION_EPSILON:
-            open_time = _safe_int(episode.get("open_time"))
-            hold_ms = None
-            if open_time is not None and fill_time is not None and fill_time >= open_time:
-                hold_ms = fill_time - open_time
-            net_pnl_complete = bool(episode.get("realized_pnl_complete", True)) and bool(episode.get("fee_complete", True))
-            closed_episodes.append(
-                {
-                    "open_time": open_time,
-                    "close_time": fill_time,
-                    "hold_ms": hold_ms,
-                    "net_pnl": (
-                        float((episode.get("realized_pnl") or 0.0) - (episode.get("fees") or 0.0))
-                        if net_pnl_complete
-                        else None
-                    ),
-                    "net_pnl_complete": net_pnl_complete,
-                }
-            )
+        episode["open_quantity"] = max(0.0, episode["open_quantity"] - quantity)
+        if episode["open_quantity"] <= POSITION_EPSILON:
+            open_time = episode.get("open_time")
+            hold_ms = fill_time - open_time if open_time is not None and fill_time is not None and fill_time >= open_time else None
+            closed_episodes.append({
+                "open_time": open_time,
+                "close_time": fill_time,
+                "hold_ms": hold_ms,
+                "net_pnl_complete": episode["pnl_complete"] and len(episode["assets"]) <= 1,
+            })
             active_episodes.pop(key, None)
 
     return closed_episodes
@@ -761,6 +804,7 @@ def _normalize_positions(
     market: str,
     *,
     trading_mode: str = DEFAULT_TRADING_MODE,
+    canonical_symbols: bool = False,
 ) -> list[dict[str, Any]]:
     rows = _extract_rows(payload, "positions", "items")
     if not rows and isinstance(payload, list):
@@ -844,6 +888,7 @@ def _normalize_positions(
                 "symbol": _normalize_symbol_for_trading_mode(
                     _pick(row, "symbol", "instId"),
                     trading_mode,
+                    canonical_symbols=canonical_symbols,
                 ),
                 "position_id": None if position_id in (None, "") else str(position_id),
                 "separated_open_order_id": (
@@ -885,6 +930,7 @@ def _normalize_orders(
     market: str,
     *,
     trading_mode: str = DEFAULT_TRADING_MODE,
+    canonical_symbols: bool = False,
 ) -> list[dict[str, Any]]:
     rows = _extract_rows(payload, "orders", "items")
     if not rows and isinstance(payload, list):
@@ -893,7 +939,9 @@ def _normalize_orders(
         {
             "account_scope": _normalize_account_scope(market, row, trading_mode=trading_mode),
             "market": market,
-            "symbol": _normalize_symbol_for_trading_mode(_pick(row, "symbol"), trading_mode),
+            "symbol": _normalize_symbol_for_trading_mode(
+                _pick(row, "symbol"), trading_mode, canonical_symbols=canonical_symbols
+            ),
             "order_id": _normalize_order_identifier(row),
             "algo_id": str(_pick(row, "algoId") or ""),
             "client_order_id": str(
@@ -925,6 +973,11 @@ def _normalize_orders(
         }
         for row in rows
     ]
+
+
+def _fill_asset(value: Any) -> str | None:
+    asset = value.strip().upper() if isinstance(value, str) else ""
+    return asset if asset and asset != "UNKNOWN" else None
 
 
 def _normalize_fills(
@@ -963,7 +1016,10 @@ def _normalize_fills(
                 "quantity": _to_float(_pick(row, "qty", "quantity")),
                 "notional": _to_float(_pick(row, "quoteQty", "quoteQty", "turnover")),
                 "realized_pnl": _to_float(_pick(row, "realizedPnl", "realized_pnl", "pnl")),
+                "realized_pnl_asset": _fill_asset(_pick(row, "realized_pnl_asset", "realizedPnlAsset")),
                 "fee": _to_float(_pick(row, "commission", "fee", "fees")),
+                "commission_asset": _fill_asset(_pick(row, "commissionAsset", "commission_asset")),
+                "is_maker": _coerce_bool(_pick(row, "isMaker", "is_maker", "maker")),
                 "time": int(_pick(row, "time") or 0),
             }
         )
@@ -1478,6 +1534,7 @@ def _has_replay_carry_in(fills: list[dict[str, Any]], orders: list[dict[str, Any
 class TradeDataAggregator:
     def __init__(self, fetcher: Any | None = None) -> None:
         self.fetcher = fetcher or WeexApiFetcher()
+        self._canonical_futures_symbols = isinstance(self.fetcher, WeexApiFetcher)
 
     def _collect_spot_balances(
         self,
@@ -1525,7 +1582,13 @@ class TradeDataAggregator:
                 ],
             )
             return [], True
-        return _normalize_orders(payload, "futures", trading_mode=trading_mode), False
+        meta = _extract_meta(payload)
+        _merge_degraded_reasons(degraded_reasons, list(meta.get("degraded_reasons") or []))
+        if _FUTURES_HISTORY_RATE_LIMITED in degraded_reasons:
+            _merge_constraints(constraints, [_FUTURES_HISTORY_RATE_LIMIT_CONSTRAINT])
+        return _normalize_orders(
+            payload, "futures", trading_mode=trading_mode, canonical_symbols=self._canonical_futures_symbols
+        ), bool(meta.get("partial"))
 
     def _collect_recent_spot_orders(
         self,
@@ -1556,7 +1619,9 @@ class TradeDataAggregator:
                 ],
             )
             return [], True
-        return _normalize_orders(payload, "spot"), False
+        meta = _extract_meta(payload)
+        _merge_degraded_reasons(degraded_reasons, list(meta.get("degraded_reasons") or []))
+        return _normalize_orders(payload, "spot"), bool(meta.get("partial"))
 
     def collect_replay_payload(
         self,
@@ -1579,7 +1644,7 @@ class TradeDataAggregator:
 
         if normalized_market == "spot" and not normalized_symbol:
             raise AggregationInputError(
-                "spot replay collection requires a symbol because current spot history endpoints are symbol-specific."
+                "spot replay collection requires a symbol to limit the collected history to one trading pair."
             )
         if normalized_market == "all" and not normalized_symbol:
             constraints = [
@@ -1601,6 +1666,7 @@ class TradeDataAggregator:
         fills: list[dict[str, Any]] = []
         bills: list[dict[str, Any]] = []
         price_series: list[dict[str, Any]] = []
+        history_rate_limited = False
 
         if self.fetcher is not None and normalized_market in {"futures", "all"}:
             futures_balance_payload = self.fetcher.fetch_futures_balance(
@@ -1611,16 +1677,31 @@ class TradeDataAggregator:
                 profile_name=profile_name,
                 trading_mode=mode,
             )
+            order_window = (
+                {"max_span_days": PROFILE_FUTURES_HISTORY_WINDOW_DAYS}
+                if focus == "profile" and normalized_period == "30d" and mode == "live"
+                else {}
+            )
             futures_orders_payload = self.fetcher.fetch_futures_orders(
                 profile_name=profile_name,
                 trading_mode=mode,
                 start_ms=start_ms,
                 end_ms=end_ms,
                 symbol=normalized_symbol,
+                **order_window,
             )
             balances.extend(_normalize_balance_entries(futures_balance_payload, "futures", trading_mode=mode))
-            positions.extend(_normalize_positions(futures_positions_payload, "futures", trading_mode=mode))
-            orders.extend(_normalize_orders(futures_orders_payload, "futures", trading_mode=mode))
+            positions.extend(_normalize_positions(
+                futures_positions_payload, "futures", trading_mode=mode, canonical_symbols=self._canonical_futures_symbols
+            ))
+            orders.extend(_normalize_orders(
+                futures_orders_payload, "futures", trading_mode=mode, canonical_symbols=self._canonical_futures_symbols
+            ))
+            history_rate_limited = _FUTURES_HISTORY_RATE_LIMITED in (
+                _extract_meta(futures_orders_payload).get("degraded_reasons") or []
+            )
+            if history_rate_limited:
+                _merge_constraints(constraints, [_FUTURES_HISTORY_RATE_LIMIT_CONSTRAINT])
             futures_meta_sources: list[Any] = [futures_orders_payload]
             if mode == "demo":
                 partial = True
@@ -1634,7 +1715,7 @@ class TradeDataAggregator:
                         "demo_futures_tp_sl_state_unavailable",
                     ],
                 )
-            else:
+            elif not history_rate_limited:
                 futures_fills_payload = self.fetcher.fetch_futures_fills(
                     profile_name=profile_name,
                     start_ms=start_ms,
@@ -1669,20 +1750,22 @@ class TradeDataAggregator:
                     partial = True
                 _merge_degraded_reasons(degraded_reasons, list(meta.get("degraded_reasons") or []))
                 _merge_constraints(constraints, list(meta.get("constraints") or []))
-            if normalized_symbol:
+            if normalized_symbol and not history_rate_limited:
                 price_series.extend(
                     _normalize_klines(
                         self.fetcher.fetch_futures_klines(
+                            profile_name=profile_name,
                             symbol=normalized_symbol,
                             start_ms=start_ms,
                             end_ms=end_ms,
+                            **({"trading_mode": mode} if mode == "demo" else {}),
                         ),
                         "futures",
                         normalized_symbol,
                     )
                 )
 
-        if self.fetcher is not None and normalized_market in {"spot", "all"} and normalized_symbol:
+        if self.fetcher is not None and normalized_market in {"spot", "all"} and normalized_symbol and not history_rate_limited:
             spot_balances, spot_balance_partial = self._collect_spot_balances(
                 profile_name=profile_name,
                 degraded_reasons=degraded_reasons,
@@ -1753,11 +1836,19 @@ class TradeDataAggregator:
         if _has_replay_carry_in(fills, orders):
             partial = True
             _merge_degraded_reasons(degraded_reasons, ["replay_carry_in_detected"])
-        if any(episode.get("net_pnl") is None for episode in closed_episode_stats):
+        if any(
+            fill["market"] == "futures"
+            and (pnl := fill["realized_pnl"]) is not None
+            and math.isfinite(pnl)
+            and pnl != 0
+            and fill["realized_pnl_asset"] is None
+            for fill in fills
+        ):
+            _merge_degraded_reasons(degraded_reasons, ["futures_realized_pnl_asset_unavailable"])
+        if any(not episode["net_pnl_complete"] for episode in closed_episode_stats):
             partial = True
             _merge_degraded_reasons(degraded_reasons, ["replay_episode_pnl_unavailable"])
-        bill_summary = _summarize_bill_adjustments(bills, fallback_market=normalized_market)
-        if bill_summary.get("unclassified_bill_types"):
+        if _unclassified_nonzero_bill_types(bills, fallback_market=normalized_market):
             _merge_degraded_reasons(degraded_reasons, ["replay_bill_types_unclassified"])
 
         return {
@@ -1795,6 +1886,7 @@ class TradeDataAggregator:
         symbol: str | None = None,
     ) -> dict[str, Any]:
         last_payload: dict[str, Any] | None = None
+        last_with_fills: tuple[int, str, dict[str, Any]] | None = None
         for index, period in enumerate(PROFILE_PERIODS):
             payload = self.collect_replay_payload(
                 profile_name=profile_name,
@@ -1805,10 +1897,28 @@ class TradeDataAggregator:
                 focus="profile",
             )
             payload["profile_period_candidate"] = period
+            history_rate_limited = _FUTURES_HISTORY_RATE_LIMITED in (payload.get("degraded_reasons") or [])
+            if history_rate_limited and last_with_fills is not None:
+                attempted_period = period
+                index, period, known = last_with_fills
+                payload = {
+                    **known,
+                    "partial": True,
+                    "degraded_reasons": list(known.get("degraded_reasons") or []),
+                    "constraints": list(known.get("constraints") or []),
+                }
+                _merge_degraded_reasons(payload["degraded_reasons"], [_FUTURES_HISTORY_RATE_LIMITED])
+                _merge_constraints(payload["constraints"], [{
+                    "code": "profile_window_expansion_rate_limited",
+                    "message": f"Futures history was rate-limited while expanding to {attempted_period}. "
+                               f"This profile uses the previously collected {period} window.",
+                }])
+            elif payload.get("fills"):
+                last_with_fills = (index, period, payload)
             last_payload = payload
             sample_trade_count = _profile_sample_trade_count(payload)
             sample_quality = _sample_quality(sample_trade_count)
-            if sample_quality != "minimal":
+            if sample_quality != "minimal" or history_rate_limited:
                 payload["raw_closed_trade_count"] = int(payload.get("closed_trade_count") or 0)
                 payload["closed_trade_count"] = sample_trade_count
                 payload["selected_period"] = period
@@ -1883,6 +1993,7 @@ class TradeDataAggregator:
                 self.fetcher.fetch_futures_positions(profile_name=profile_name, trading_mode=mode),
                 "futures",
                 trading_mode=mode,
+                canonical_symbols=self._canonical_futures_symbols,
             )
             recent_orders, recent_orders_partial = self._collect_recent_futures_orders(
                 profile_name=profile_name,
@@ -1894,6 +2005,7 @@ class TradeDataAggregator:
                 constraints=constraints,
             )
             partial = partial or recent_orders_partial
+            history_rate_limited = _FUTURES_HISTORY_RATE_LIMITED in degraded_reasons
             if mode == "demo":
                 partial = True
                 _merge_degraded_reasons(
@@ -1906,7 +2018,7 @@ class TradeDataAggregator:
                 )
                 open_orders = []
                 conditional_orders = []
-            else:
+            elif not history_rate_limited:
                 open_orders = _normalize_orders(
                     self.fetcher.fetch_futures_open_orders(
                         profile_name=profile_name,
@@ -1921,16 +2033,21 @@ class TradeDataAggregator:
                     ),
                     "futures",
                 )
-            if symbol:
+            if symbol and not history_rate_limited:
+                market_route = {"trading_mode": mode} if mode == "demo" else {}
                 current_price = _safe_current_price(
-                    fetch_latest_price=lambda: self.fetcher.fetch_futures_latest_price(symbol=symbol),
+                    fetch_latest_price=lambda: self.fetcher.fetch_futures_latest_price(
+                        profile_name=profile_name, symbol=symbol, **market_route,
+                    ),
                     market="futures",
                     symbol=symbol,
                     degraded_reasons=degraded_reasons,
                     fetch_klines=lambda: self.fetcher.fetch_futures_klines(
+                        profile_name=profile_name,
                         symbol=symbol,
                         start_ms=start_ms,
                         end_ms=end_ms,
+                        **market_route,
                     ),
                 )
                 if current_price is None:
@@ -2010,7 +2127,7 @@ class TradeDataAggregator:
                 "available_balance": primary_balance.get("available_balance") if primary_balance else None,
             }
 
-        if normalized_market == "futures":
+        if normalized_market == "futures" and not history_rate_limited:
             tp_sl.update(
                 _build_order_risk_tp_sl_state(
                     market="futures",
@@ -2070,7 +2187,7 @@ class TradeDataAggregator:
         balances: list[dict[str, Any]]
         positions: list[dict[str, Any]]
         recent_orders: list[dict[str, Any]]
-        open_orders: list[dict[str, Any]]
+        open_orders: list[dict[str, Any]] = []
         conditional_orders: list[dict[str, Any]] = []
         current_price: float | None = None
         market_snapshot_symbol = normalized_symbol
@@ -2085,6 +2202,7 @@ class TradeDataAggregator:
                 self.fetcher.fetch_futures_positions(profile_name=profile_name, trading_mode=mode),
                 "futures",
                 trading_mode=mode,
+                canonical_symbols=self._canonical_futures_symbols,
             )
             recent_orders, recent_orders_partial = self._collect_recent_futures_orders(
                 profile_name=profile_name,
@@ -2096,6 +2214,7 @@ class TradeDataAggregator:
                 constraints=constraints,
             )
             partial = partial or recent_orders_partial
+            history_rate_limited = _FUTURES_HISTORY_RATE_LIMITED in degraded_reasons
             if mode == "demo":
                 partial = True
                 _merge_degraded_reasons(
@@ -2108,7 +2227,7 @@ class TradeDataAggregator:
                 )
                 open_orders = []
                 conditional_orders = []
-            else:
+            elif not history_rate_limited:
                 open_orders = _normalize_orders(
                     self.fetcher.fetch_futures_open_orders(
                         profile_name=profile_name,
@@ -2130,16 +2249,21 @@ class TradeDataAggregator:
                     open_orders=open_orders,
                     conditional_orders=conditional_orders,
                 )
-            if market_snapshot_symbol:
+            if market_snapshot_symbol and not history_rate_limited:
+                market_route = {"trading_mode": mode} if mode == "demo" else {}
                 current_price = _safe_current_price(
-                    fetch_latest_price=lambda: self.fetcher.fetch_futures_latest_price(symbol=market_snapshot_symbol),
+                    fetch_latest_price=lambda: self.fetcher.fetch_futures_latest_price(
+                        profile_name=profile_name, symbol=market_snapshot_symbol, **market_route,
+                    ),
                     market="futures",
                     symbol=market_snapshot_symbol,
                     degraded_reasons=degraded_reasons,
                     fetch_klines=lambda: self.fetcher.fetch_futures_klines(
+                        profile_name=profile_name,
                         symbol=market_snapshot_symbol,
                         start_ms=start_ms,
                         end_ms=end_ms,
+                        **market_route,
                     ),
                 )
                 if current_price is None:
@@ -2220,11 +2344,13 @@ class TradeDataAggregator:
                 "available_balance": primary_balance.get("available_balance") if primary_balance else None,
             }
 
+        resolved_language = resolve_language(language)
         return {
             "mode": "account_scan",
             "trading_mode": mode,
             "environment": environment,
-            "user_environment_prefix": _user_environment_prefix(environment, language),
+            "language": resolved_language,
+            "user_environment_prefix": _user_environment_prefix(environment, resolved_language),
             "market": normalized_market,
             "symbol": normalized_symbol,
             "account_snapshot": account_snapshot,
@@ -2243,6 +2369,14 @@ class TradeDataAggregator:
 
 
 class WeexApiFetcher:
+    def __init__(self, *, bind_account: bool = False, expected_account_binding: str | None = None) -> None:
+        self._bind_account = bind_account or expected_account_binding is not None
+        self._expected_account_binding = expected_account_binding
+        self._bound_contract_client: tuple[Any, Any] | None = None
+        self._bound_contract_client_key: tuple[str, str] | None = None
+        self.account_binding: str | None = None
+        self.profile_reference: str | None = None
+
     def _contract_module(self) -> Any:
         import weex_contract_api as contract_api
 
@@ -2253,7 +2387,13 @@ class WeexApiFetcher:
 
         return spot_api
 
-    def _build_contract_client(self, profile_name: str) -> tuple[Any, Any]:
+    def _build_contract_client(
+        self, profile_name: str, *, trading_mode: str = DEFAULT_TRADING_MODE,
+    ) -> tuple[Any, Any]:
+        mode = _normalize_trading_mode(trading_mode)
+        client_key = (profile_name, mode)
+        if self._bound_contract_client is not None and self._bound_contract_client_key == client_key:
+            return self._bound_contract_client
         contract_api = self._contract_module()
         contract_api.refresh_agent_records(command="trade-aggregator.contract")
         contract_api.ensure_private_runtime_ready(
@@ -2261,45 +2401,80 @@ class WeexApiFetcher:
             auto_setup=True,
             language=None,
         )
-        profile = contract_api.resolve_runtime_profile(
-            requested_profile=profile_name,
-            allow_invalid_default=False,
-        )
+        try:
+            profile = contract_api.resolve_runtime_profile(
+                requested_profile=profile_name,
+                allow_invalid_default=False,
+            )
+        except SystemExit as exc:
+            if self._expected_account_binding is not None:
+                raise _BoundAccountError("The confirmed monitor profile is unavailable.") from exc
+            raise
         contract_api.require_private_profile(profile)
-        env_base_url = os.getenv("WEEX_CONTRACT_API_BASE") or os.getenv("WEEX_API_BASE")
-        base_url = (
-            (profile.contract_base_url if profile else "")
-            or env_base_url
-            or contract_api.DEFAULT_BASE_URL
+        read_settings = resolve_local_mcp_read_settings(
+            profile=profile,
+            active_product="contract",
+            **({"trading_mode": mode} if mode == "demo" else {}),
         )
-        locale = os.getenv("WEEX_LOCALE") or contract_api.DEFAULT_LOCALE
-        timeout = float(os.getenv("WEEX_API_TIMEOUT", contract_api.DEFAULT_TIMEOUT))
         client = contract_api.WeexContractClient(
-            base_url=base_url,
-            timeout=timeout,
-            locale=locale,
+            base_url=read_settings.futures_base_url,
+            timeout=read_settings.timeout_seconds,
+            locale=read_settings.locale,
             api_key=None,
             api_secret=None,
             api_passphrase=None,
             profile_name=profile.name if profile else None,
+            mcp_read_settings=read_settings,
         )
+        if self._bind_account:
+            def bound_gateway(**kwargs: Any) -> LocalMcpGateway:
+                gateway = LocalMcpGateway(**kwargs)
+                if kwargs["profile_id"] is not None:
+                    self.account_binding = gateway.bind_read_account(self._expected_account_binding)
+                    self.profile_reference = profile.profile_id
+                return gateway
+
+            client.mcp_read_facade = McpReadFacade(settings=read_settings, gateway_factory=bound_gateway)
+            self.account_binding = None
+            self.profile_reference = None
+            self._bound_contract_client = contract_api, client
+            self._bound_contract_client_key = client_key
         return contract_api, client
 
-    def _build_public_contract_client(self) -> tuple[Any, Any]:
+    def _build_public_contract_client(
+        self, profile_name: str = "", *, trading_mode: str = DEFAULT_TRADING_MODE,
+    ) -> tuple[Any, Any]:
+        mode = _normalize_trading_mode(trading_mode)
+        market_route = {"trading_mode": mode} if mode == "demo" else {}
+        if self._bind_account:
+            return self._build_contract_client(profile_name, **market_route)
         contract_api = self._contract_module()
         contract_api.refresh_agent_records(command="trade-aggregator.contract.public")
-        env_base_url = os.getenv("WEEX_CONTRACT_API_BASE") or os.getenv("WEEX_API_BASE")
-        base_url = env_base_url or contract_api.DEFAULT_BASE_URL
-        locale = os.getenv("WEEX_LOCALE") or contract_api.DEFAULT_LOCALE
-        timeout = float(os.getenv("WEEX_API_TIMEOUT", contract_api.DEFAULT_TIMEOUT))
+        profile = contract_api.resolve_runtime_profile(
+            requested_profile=profile_name,
+            allow_invalid_default=False,
+        ) if profile_name else None
+        if profile is not None and mode == "demo":
+            futures_base_url = resolve_local_mcp_read_settings(
+                profile=profile, active_product="contract", trading_mode=mode, signed_demo=False,
+            ).futures_base_url
+        else:
+            futures_base_url = profile.contract_base_url if profile else None
+        read_settings = resolve_local_mcp_read_settings(
+            profile=None,
+            explicit_futures_base_url=futures_base_url,
+            active_product="contract",
+            **market_route,
+        )
         client = contract_api.WeexContractClient(
-            base_url=base_url,
-            timeout=timeout,
-            locale=locale,
+            base_url=read_settings.futures_base_url,
+            timeout=read_settings.timeout_seconds,
+            locale=read_settings.locale,
             api_key=None,
             api_secret=None,
             api_passphrase=None,
             profile_name=None,
+            mcp_read_settings=read_settings,
         )
         return contract_api, client
 
@@ -2316,22 +2491,19 @@ class WeexApiFetcher:
             allow_invalid_default=False,
         )
         spot_api.require_private_profile(profile)
-        env_base_url = os.getenv("WEEX_SPOT_API_BASE") or os.getenv("WEEX_API_BASE")
-        base_url = (
-            (profile.spot_base_url if profile else "")
-            or env_base_url
-            or spot_api.DEFAULT_BASE_URL
+        read_settings = resolve_local_mcp_read_settings(
+            profile=profile,
+            active_product="spot",
         )
-        locale = os.getenv("WEEX_LOCALE") or spot_api.DEFAULT_LOCALE
-        timeout = float(os.getenv("WEEX_API_TIMEOUT", spot_api.DEFAULT_TIMEOUT))
         client = spot_api.WeexSpotClient(
-            base_url=base_url,
-            timeout=timeout,
-            locale=locale,
+            base_url=read_settings.spot_base_url,
+            timeout=read_settings.timeout_seconds,
+            locale=read_settings.locale,
             api_key=None,
             api_secret=None,
             api_passphrase=None,
             profile_name=profile.name if profile else None,
+            mcp_read_settings=read_settings,
         )
         return spot_api, client
 
@@ -2342,22 +2514,19 @@ class WeexApiFetcher:
             requested_profile=profile_name,
             allow_invalid_default=False,
         )
-        env_base_url = os.getenv("WEEX_SPOT_API_BASE") or os.getenv("WEEX_API_BASE")
-        base_url = (
-            (profile.spot_base_url if profile else "")
-            or env_base_url
-            or spot_api.DEFAULT_BASE_URL
+        read_settings = resolve_local_mcp_read_settings(
+            profile=profile,
+            active_product="spot",
         )
-        locale = os.getenv("WEEX_LOCALE") or spot_api.DEFAULT_LOCALE
-        timeout = float(os.getenv("WEEX_API_TIMEOUT", spot_api.DEFAULT_TIMEOUT))
         client = spot_api.WeexSpotClient(
-            base_url=base_url,
-            timeout=timeout,
-            locale=locale,
+            base_url=read_settings.spot_base_url,
+            timeout=read_settings.timeout_seconds,
+            locale=read_settings.locale,
             api_key=None,
             api_secret=None,
             api_passphrase=None,
             profile_name=None,
+            mcp_read_settings=read_settings,
         )
         return spot_api, client
 
@@ -2370,18 +2539,34 @@ class WeexApiFetcher:
         body: dict[str, Any] | None = None,
         public: bool = False,
         trading_mode: str = DEFAULT_TRADING_MODE,
+        contract_client: tuple[Any, Any] | None = None,
     ) -> Any:
-        if public:
-            contract_api, client = self._build_public_contract_client()
+        mode = _normalize_trading_mode(trading_mode)
+        market_route = {"trading_mode": mode} if mode == "demo" else {}
+        if contract_client is not None:
+            contract_api, client = contract_client
+        elif public:
+            contract_api, client = self._build_public_contract_client(profile_name, **market_route)
         else:
-            contract_api, client = self._build_contract_client(profile_name)
+            contract_api, client = self._build_contract_client(profile_name, **market_route)
         endpoint = contract_api.ENDPOINTS[endpoint_key]
-        contract_api.validate_endpoint_trading_mode(endpoint, trading_mode)
-        prepared = client.prepare_request(endpoint, query=query, body=body or {})
-        response = client.send(prepared)
+        contract_api.validate_endpoint_trading_mode(endpoint, mode)
+        response = client.read_endpoint(
+            endpoint=endpoint,
+            query=query,
+            body=body or {},
+        )
         if not response.get("ok"):
+            error = response.get("error")
+            if (
+                self._bind_account and isinstance(error, dict)
+                and error.get("code") == "reconciliation_binding_mismatch"
+            ):
+                raise _BoundAccountError("The confirmed monitor account binding changed.")
+            if endpoint_key in {"transaction.get_order_history", "sim.transaction.get_order_history"}:
+                raise _ContractOrderHistoryError(endpoint_key, response)
             raise AggregationInputError(
-                f"Contract request failed for {endpoint_key}: {response.get('error')}"
+                f"Contract request failed for {endpoint_key}: {error}"
             )
         return response.get("data")
 
@@ -2399,12 +2584,13 @@ class WeexApiFetcher:
         else:
             spot_api, client = self._build_spot_client(profile_name)
         endpoint = spot_api.ENDPOINTS[endpoint_key]
-        prepared = client.prepare_request(endpoint, query=query, body=body or {})
-        response = client.send(prepared)
+        response = client.read_endpoint(
+            endpoint=endpoint,
+            query=query,
+            body=body or {},
+        )
         if not response.get("ok"):
-            raise AggregationInputError(
-                f"Spot request failed for {endpoint_key}: {response.get('error')}"
-            )
+            raise _SpotReadError(endpoint_key, response)
         return response.get("data")
 
     def _build_meta_payload(
@@ -2466,23 +2652,34 @@ class WeexApiFetcher:
         start_ms: int,
         end_ms: int,
         symbol: str | None,
+        max_span_days: int = MAX_FUTURES_WINDOW_DAYS,
     ) -> Any:
         mode = _normalize_trading_mode(trading_mode)
         endpoint_key = "sim.transaction.get_order_history" if mode == "demo" else "transaction.get_order_history"
         normalized_symbol = str(symbol or "").strip().upper() or None
+        contract_client = self._build_contract_client(profile_name, trading_mode=mode) if mode == "demo" else None
+        standard_demo = contract_client is not None and contract_client[1].base_url in FUTURES_DEMO_API_ORIGINS
+        page_limit = FUTURES_LEGACY_DEMO_ORDER_LIMIT if mode == "demo" and not standard_demo else FUTURES_ORDER_LIMIT
         upstream_symbol = normalized_symbol
         local_demo_symbol = None
-        if mode == "demo" and normalized_symbol and not normalized_symbol.endswith("SUSDT"):
+        if mode == "demo" and not standard_demo and normalized_symbol and not normalized_symbol.endswith("SUSDT"):
             upstream_symbol = None
             local_demo_symbol = normalized_symbol
         rows: list[dict[str, Any]] = []
-        for window in split_time_range(start_ms, end_ms, max_span_days=MAX_FUTURES_WINDOW_DAYS):
+        degraded_reasons: list[str] = []
+        requests_used = 0
+        history_rate_limited = False
+
+        def collect_window(window: TimeWindow, *, first_page_only: bool = False) -> None:
+            nonlocal requests_used, history_rate_limited
+            if history_rate_limited:
+                return
             page = 0
-            while True:
+            while requests_used < FUTURES_ORDER_HISTORY_MAX_REQUESTS:
                 query: dict[str, Any] = {
                     "startTime": window.start_ms,
                     "endTime": window.end_ms,
-                    "limit": FUTURES_ORDER_LIMIT,
+                    "limit": page_limit,
                     "page": page,
                 }
                 if upstream_symbol:
@@ -2494,26 +2691,53 @@ class WeexApiFetcher:
                 }
                 if mode == "demo":
                     kwargs["trading_mode"] = mode
-                payload = self._send_contract_request(**kwargs)
+                    kwargs["contract_client"] = contract_client
+                requests_used += 1
+                try:
+                    payload = self._send_contract_request(**kwargs)
+                except _ContractOrderHistoryError as exc:
+                    reason = _futures_history_recovery_reason(exc) if first_page_only and rows else None
+                    if reason is None:
+                        raise
+                    _merge_degraded_reasons(degraded_reasons, [reason])
+                    history_rate_limited = reason == _FUTURES_HISTORY_RATE_LIMITED
+                    return
                 page_rows = _extract_list_payload(payload, "items", "orders")
                 if not page_rows:
-                    break
+                    return
+                previous_count = len(rows)
                 _extend_unique_dict_rows(
                     rows,
                     page_rows,
                     identity_keys=("orderId", "clientOrderId", "time", "symbol"),
                 )
-                if len(page_rows) < FUTURES_ORDER_LIMIT:
-                    break
+                stalled = page > 0 and len(rows) == previous_count
+                if not stalled and len(page_rows) < page_limit:
+                    return
+                if stalled or first_page_only:
+                    # Some upstreams ignore page. Recover by querying disjoint,
+                    # inclusive time windows, keeping the orders already seen.
+                    if window.start_ms == window.end_ms:
+                        _merge_degraded_reasons(degraded_reasons, ["futures_order_history_pagination_not_advanced"])
+                        return
+                    midpoint = (window.start_ms + window.end_ms) // 2
+                    collect_window(TimeWindow(window.start_ms, midpoint), first_page_only=True)
+                    collect_window(TimeWindow(midpoint + 1, window.end_ms), first_page_only=True)
+                    return
                 page += 1
+            _merge_degraded_reasons(degraded_reasons, ["futures_order_history_request_limit"])
+
+        for window in split_time_range(start_ms, end_ms, max_span_days=max_span_days):
+            collect_window(window)
+            if history_rate_limited:
+                break
         if local_demo_symbol:
             rows = [
                 row
                 for row in rows
-                if _normalize_demo_symbol_for_display(_pick(row, "symbol", "instId"))
-                == local_demo_symbol
+                if str(_pick(row, "symbol", "instId") or "").strip().upper() == local_demo_symbol
             ]
-        return rows
+        return self._build_meta_payload(rows, partial=bool(degraded_reasons), degraded_reasons=degraded_reasons)
 
     def fetch_futures_fills(
         self,
@@ -2573,7 +2797,7 @@ class WeexApiFetcher:
             query: dict[str, Any] = {
                 "startTime": window_start,
                 "endTime": window_end,
-                "limit": FUTURES_ORDER_LIMIT,
+                "limit": FUTURES_HISTORICAL_PENDING_LIMIT,
             }
             if symbol:
                 query["symbol"] = symbol
@@ -2679,17 +2903,21 @@ class WeexApiFetcher:
     def fetch_futures_klines(
         self,
         *,
+        profile_name: str = "",
         symbol: str,
         start_ms: int,
         end_ms: int,
+        trading_mode: str = DEFAULT_TRADING_MODE,
     ) -> Any:
+        mode = _normalize_trading_mode(trading_mode)
+        market_route = {"trading_mode": mode} if mode == "demo" else {}
         rows: list[list[Any]] = []
         cursor = start_ms
         chunk_ms = KLINE_LIMIT * HOUR_MS
         while cursor <= end_ms:
             chunk_end = min(end_ms, cursor + chunk_ms - 1)
             payload = self._send_contract_request(
-                profile_name="",
+                profile_name=profile_name,
                 endpoint_key="market.get_history_klines",
                 query={
                     "symbol": symbol,
@@ -2700,6 +2928,7 @@ class WeexApiFetcher:
                     "priceType": "LAST",
                 },
                 public=True,
+                **market_route,
             )
             if isinstance(payload, list):
                 rows.extend(payload)
@@ -2732,6 +2961,7 @@ class WeexApiFetcher:
         if not symbol:
             return []
         rows: list[dict[str, Any]] = []
+        degraded_reasons: list[str] = []
         for window in split_time_range(start_ms, end_ms, max_span_days=MAX_SPOT_HISTORY_WINDOW_DAYS):
             page = 1
             request_limit = SPOT_ORDER_LIMIT
@@ -2756,11 +2986,15 @@ class WeexApiFetcher:
                 page_rows = _extract_list_payload(payload, "items", "orders")
                 if not page_rows:
                     break
+                previous_count = len(rows)
                 _extend_unique_dict_rows(rows, page_rows, identity_keys=("orderId", "clientOrderId", "time", "symbol"))
+                if page > 1 and len(rows) == previous_count:
+                    _merge_degraded_reasons(degraded_reasons, ["spot_order_history_pagination_not_advanced"])
+                    break
                 if len(page_rows) < request_limit:
                     break
                 page += 1
-        return rows
+        return self._build_meta_payload(rows, partial=bool(degraded_reasons), degraded_reasons=degraded_reasons)
 
     def fetch_spot_fills(
         self,
@@ -2819,11 +3053,10 @@ class WeexApiFetcher:
         def collect_window(window_start: int, window_end: int) -> None:
             nonlocal partial
             body: dict[str, Any] = {
+                "after": window_start,
                 "before": window_end + 1,
                 "limit": SPOT_BILL_LIMIT,
             }
-            if window_start > 0:
-                body["after"] = window_start - 1
             payload = self._send_spot_request(
                 profile_name=profile_name,
                 endpoint_key="spot.account.get_bill_records",
@@ -2861,15 +3094,19 @@ class WeexApiFetcher:
             public=True,
         )
 
-    def fetch_futures_latest_price(self, *, symbol: str) -> Any:
+    def fetch_futures_latest_price(
+        self, *, profile_name: str = "", symbol: str, trading_mode: str = DEFAULT_TRADING_MODE,
+    ) -> Any:
+        mode = _normalize_trading_mode(trading_mode)
         return self._send_contract_request(
-            profile_name="",
+            profile_name=profile_name,
             endpoint_key="market.get_symbol_price",
             query={
                 "symbol": symbol,
                 "priceType": "MARK",
             },
             public=True,
+            **({"trading_mode": mode} if mode == "demo" else {}),
         )
 
     def fetch_futures_open_orders(
@@ -3008,13 +3245,23 @@ def cmd_collect_order_risk(args: argparse.Namespace) -> int:
 
 
 def cmd_collect_account_risk(args: argparse.Namespace) -> int:
-    payload = TradeDataAggregator().collect_account_risk_payload(
+    expected_binding = _arg_value(args, "account_binding")
+    bind_account = _arg_value(args, "bind_account", False) or expected_binding is not None
+    if bind_account and args.market != "futures":
+        raise AggregationInputError("An account binding is only supported for futures monitoring.")
+    fetcher = WeexApiFetcher(bind_account=True, expected_account_binding=expected_binding) if bind_account else None
+    aggregator = TradeDataAggregator(fetcher=fetcher) if fetcher is not None else TradeDataAggregator()
+    payload = aggregator.collect_account_risk_payload(
         profile_name=args.profile,
         market=args.market,
         trading_mode=getattr(args, "trading_mode", DEFAULT_TRADING_MODE),
         symbol=args.symbol,
         language=_arg_value(args, "language", None),
     )
+    if fetcher is not None:
+        if fetcher.account_binding is None or fetcher.profile_reference is None:
+            raise _BoundAccountError("The monitor account binding is unavailable.")
+        payload.update(account_binding=fetcher.account_binding, profile_reference=fetcher.profile_reference)
     _output_json(payload, args.pretty)
     return 0
 
@@ -3054,6 +3301,8 @@ def build_parser() -> argparse.ArgumentParser:
     collect_account_risk.add_argument("--trading-mode", choices=TRADING_MODES, default=DEFAULT_TRADING_MODE)
     collect_account_risk.add_argument("--symbol", default=None, help="Optional trading pair focus.")
     collect_account_risk.add_argument("--language", choices=("zh", "en"), default=None, help="Language for user-facing environment prefix.")
+    collect_account_risk.add_argument("--bind-account", action="store_true", help=argparse.SUPPRESS)
+    collect_account_risk.add_argument("--account-binding", help=argparse.SUPPRESS)
     collect_account_risk.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
 
     return parser
@@ -3071,6 +3320,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "collect-account-risk":
             return cmd_collect_account_risk(args)
         raise SystemExit(f"Unsupported command: {args.command}")
+    except _BoundAccountError as exc:
+        _output_json({"ok": False, "code": "monitor_account_binding_mismatch", "error": str(exc)}, args.pretty)
+        return 1
+    except McpReadCompatibilityError as exc:
+        _output_json({"ok": False, "code": exc.code, "error": exc.message}, args.pretty)
+        return 1
     except AggregationInputError as exc:
         _output_error(str(exc), bool(getattr(args, "pretty", False)))
         return 1

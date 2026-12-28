@@ -57,6 +57,16 @@ class WeexUrlPolicyTests(unittest.TestCase):
         self.assertNotIn("must use", exc_info.exception.localized_message("zh"))
         self.assertIn("must use", exc_info.exception.localized_message("en"))
 
+    def test_rejects_invalid_ports_before_saving_an_origin(self) -> None:
+        for port in ("bad", "0", "65536"):
+            with self.subTest(port=port):
+                with self.assertRaises(BaseUrlPolicyError):
+                    validate_weex_base_url(f"https://api-spot.weex.com:{port}", require_origin_only=True)
+        self.assertEqual(
+            validate_weex_base_url("https://api-spot.weex.com:443", require_origin_only=True),
+            "https://api-spot.weex.com:443",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

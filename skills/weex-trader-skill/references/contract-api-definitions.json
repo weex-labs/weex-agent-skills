@@ -386,7 +386,7 @@
       "category": "account",
       "method": "GET",
       "path": "/capi/v3/account/commissionRate",
-      "doc_url": "https://www.weex.com/api-doc/contract/Account_API/GetCommissionRate",
+      "doc_url": "https://www.weex.com/api-doc/products/futures/Account_API/GetCommissionRate",
       "requires_auth": true,
       "request_transport": "query",
       "query_fields": [
@@ -411,12 +411,22 @@
         {
           "name": "makerCommissionRate",
           "type": "String",
-          "description": "Maker fee rate e.g. 0.0002 means 0.02%"
+          "description": "Maker commission rate for orders manually placed by the current user."
         },
         {
           "name": "takerCommissionRate",
           "type": "String",
-          "description": "Taker fee rate e.g. 0.0004 means 0.04%"
+          "description": "Taker commission rate for orders manually placed by the current user."
+        },
+        {
+          "name": "apiMakerCommissionRate",
+          "type": "String",
+          "description": "Maker commission rate for orders placed via API by the current user."
+        },
+        {
+          "name": "apiTakerCommissionRate",
+          "type": "String",
+          "description": "Taker commission rate for orders placed via API by the current user."
         }
       ],
       "rate_limits": [],
@@ -3334,7 +3344,7 @@
       "category": "transaction",
       "method": "GET",
       "path": "/capi/v3/order/history",
-      "doc_url": "https://www.weex.com/api-doc/contract/Transaction_API/GetOrderHistory",
+      "doc_url": "https://www.weex.com/api-doc/products/futures/Transaction_API/GetOrderHistory",
       "requires_auth": true,
       "request_transport": "query",
       "query_fields": [
@@ -3356,7 +3366,7 @@
           "name": "limit",
           "type": "Integer",
           "required": "No",
-          "description": "Number of records per page, 1-1000. Default 500."
+          "description": "Number of records per page, 1-100. Default 100."
         },
         {
           "name": "startTime",

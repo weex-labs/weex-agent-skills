@@ -47,7 +47,7 @@ Notes:
 - `degraded_reasons`: machine-readable reasons such as `spot_kline_window_unbounded`, `futures_fills_limit_hit`, `spot_tp_sl_state_unavailable`, `spot_history_skipped_without_symbol`, or `demo_futures_fills_unavailable`
 - Futures bill pagination reads the next request cursor from `nextKey.nextKeyId` and `nextKey.nextKeyTime`. A repeated cursor produces `futures_bills_cursor_stalled`; an unusable cursor that cannot be recovered by splitting the time window produces `futures_bills_window_truncated`. Either condition sets `partial=true` so callers do not present incomplete bills as complete coverage.
 - Futures historical pending orders use the official time-range request only; the aggregator does not send an undocumented `page` parameter. When the endpoint reaches its result limit, the requested range is recursively split. If the limit is still reached at the minimum split window, the collector returns the available records with `partial=true` and `futures_historical_pending_orders_window_truncated` in `degraded_reasons` instead of claiming complete coverage.
-- Spot bill collection treats the requested `start_ms` / `end_ms` as an inclusive range. Because the official endpoint defines `after` and `before` as strict bounds, each internal window `[start, end]` is sent as `after=start-1` (omitted when `start=0`) and `before=end+1`; recursively split child windows therefore have no boundary gaps.
+- Spot bill collection treats the requested `start_ms` / `end_ms` as an inclusive range. The Spot account bills endpoint takes creation time in Unix milliseconds: `after` includes the start and `before` excludes the end. Each internal window `[start, end]` is sent as `after=start` (including zero) and `before=end+1`. Split windows are adjacent; continuation keys are not used.
 - `balances[*].account_scope`, `positions[*].account_scope`, `orders[*].account_scope`, `fills[*].account_scope`, and `bills[*].account_scope` default to `personal_futures` or `personal_spot`; simulated futures rows use `sim_futures`
 - `positions[*].margin_type` is normalized from upstream `marginType` when available
 - `positions[*].position_mode` is normalized from `positionMode` / `separatedMode`; `ONE_WAY` maps to `COMBINED`, `HEDGE` maps to `SEPARATED`
@@ -86,6 +86,9 @@ Notes:
 ### Order / Fill Context Fields
 
 - `account_scope` is always present on normalized orders and fills
+- `fills[*].commission_asset` preserves the official reported `commissionAsset` for Spot and Futures; absent or null stays null. `fills[*].is_maker` is also nullable. Neither is inferred from side, spot pair, or fee rate.
+- `fills[*].realized_pnl_asset` preserves an explicitly supplied realized-PnL denomination when present, independently of the fee asset. Numeric Futures realized PnL does not by itself establish its asset. Spot history may have no realized PnL. Analysis keeps grouping and closure counts and does not subtract fees from a different or unknown asset.
+- [Futures Trade Details](https://www.weex.com/api-doc/contract/Transaction_API/GetTradeDetails) reports `realizedPnl` without a denomination. A finite nonzero Futures fill with no explicit denomination keeps `realized_pnl_asset` null and adds `futures_realized_pnl_asset_unavailable` to replay and profile `degraded_reasons`. The affected net PnL stays unavailable; the fee asset, symbol currency, balance asset, and nearby bill do not establish a fill's denomination.
 - `margin_type` and `position_mode` are nullable on historical orders/fills in the current minimal implementation because the WEEX history endpoints do not consistently expose that context on every row
 
 ## Profile Payload
@@ -152,13 +155,14 @@ Notes:
 - `recent_orders` is used to detect short-window overtrading
 - `market_snapshot.current_price` is the price anchor for limit-price distance checks
 - futures order-risk payloads can include `conditional_orders` so `missing_tp_sl` is based on live protection state instead of only the order preview
-- demo futures order-risk payloads use official `sim.*` balance, all-position, and order-history endpoints; missing demo equivalents for open orders, conditional orders, and TP/SL state are reported as degraded data
+- demo futures order-risk payloads use the simulation profile's balance, all-position, and order-history routes; missing demo equivalents for open orders, conditional orders, and TP/SL state are reported as degraded data
 
 ## Account-Risk Payload
 
 ```json
 {
   "mode": "account_scan",
+  "language": "en",
   "trading_mode": "demo",
   "environment": {
     "trading_mode": "demo",
@@ -189,16 +193,15 @@ Notes:
 Notes:
 
 - `mode = account_scan` is intentionally separate from pre-order risk payloads
+- `language` carries the resolved display language for downstream analysis
 - account-risk payloads do not require `order_preview`
 - demo futures account-risk scans are read-only and do not require a confirmation flag, but the result still carries `trading_mode` and `environment`
 
 ## Simulated Futures Scope
 
-`trading_mode=demo` is supported only with `market=futures`. The trader skill routes demo balance, all-position, order-history, and order-placement calls to the official `sim.*` contract endpoints. It does not use live futures endpoints to fill missing demo data.
+`trading_mode=demo` is supported only with `market=futures`. Balance, all-position, history, and order placement use the standard futures paths on profiles bound to `https://api-sim.weex.com` or `https://stg-api-sim.weex.tech`. The `sim.*` names remain CLI aliases. The skill does not query a real futures account to fill missing demo data.
 
-Convenience order and guard flows accept normal contract symbols such as `BTCUSDT` and convert them to the official simulated-order symbol shape before submitting `sim.transaction.place_order`. Normalized rows convert simulated endpoint symbols back to the normal contract symbol shape so `positions[*].symbol`, `orders[*].symbol`, monitor matching, and downstream analysis consistently use symbols such as `BTCUSDT`.
-
-For `sim.transaction.get_order_history`, a normal display symbol such as `BTCUSDT` is not sent as an upstream filter because the demo history API can reject it. The aggregator omits that upstream filter, paginates the returned demo history, then filters locally after normalizing official simulated symbols such as `BTCSUSDT` back to `BTCUSDT`. If the caller explicitly supplies an official simulated symbol, it remains eligible for upstream filtering.
+On either standard simulation origin, requests and normalized rows retain native symbols such as `BTCUSDT` and `ENSUSDT`. History uses the native upstream symbol filter, with at most 100 rows per page. A legacy test profile uses the old paths, recognizes the legacy demo symbol convention, and filters locally when a normal display symbol cannot be sent upstream.
 
 Expected demo degraded reasons include:
 

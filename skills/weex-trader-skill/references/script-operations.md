@@ -14,7 +14,7 @@ py -3 -m pip install --require-hashes -r requirements.lock
 python3 -m pip install --require-hashes -r requirements.lock
 ```
 
-Before private contract or spot commands, run `scripts/weex_agent_state.py --command skill.preflight ...` and inspect `runtime.host.requirements_ready`, `runtime.host.missing_modules`, and `runtime.env_validation`. The private REST CLIs now stop immediately when those checks fail instead of waiting until profile or order execution.
+Before private contract or spot commands, run `scripts/weex_agent_state.py --command skill.preflight ...` and inspect `runtime.host.requirements_ready`, `runtime.host.missing_modules`, `runtime.env_validation`, and MCP readiness. The private MCP-backed CLIs stop immediately when those checks fail instead of waiting until profile or order execution.
 
 One-command runtime setup:
 
@@ -26,9 +26,9 @@ py -3 scripts/weex_runtime_setup.py --pretty
 python3 scripts/weex_runtime_setup.py --pretty
 ```
 
-This helper installs `requirements.lock` with hash verification into the current interpreter, attempts `ensurepip` first if `pip` is missing, refreshes `agent-init.json` / `agent-runtime.json`, and reports whether the interpreter is actually ready for private WEEX CLI flows.
+This helper installs `requirements.lock` with hash verification, attempts `ensurepip` if `pip` is missing, and refreshes `agent-init.json` / `agent-runtime.json`. Full setup succeeds only when it also verifies the pinned MCP package and contract. It installs the verified wheel when the release bundles it beside `requirements.lock`.
 
-Private contract and spot CLIs also auto-attempt this helper when the current interpreter is missing required Python dependencies. Invalid runtime overrides such as a bad `WEEX_API_TIMEOUT` value still stop immediately because the helper does not modify environment variables for you.
+Private contract and spot CLIs also auto-attempt this helper when the current interpreter is missing required Python dependencies. With `--dry-run`, they read the saved route metadata without installing anything, accessing Vault, sending a WEEX request, or refreshing agent records. Invalid runtime overrides such as a bad `WEEX_API_TIMEOUT` value still stop immediately.
 
 Command launcher policy:
 
@@ -56,7 +56,7 @@ Notes:
 - explicit `ensure --accept-managed-runtime` downloads a pinned uv installer, verifies its SHA256, provisions a managed CPython 3.12.13 virtual environment, and installs `requirements.lock` with hash verification
 - user-facing AI flows should offer to perform this command after confirmation instead of requiring non-technical users to copy and run it themselves
 - the profile and vault GUI entrypoints will automatically re-launch themselves inside that managed runtime when they are started directly from a non-managed interpreter
-- this managed bootstrap is for the Windows/macOS GUI flows; terminal/private REST commands still run on the interpreter you launched and therefore still need their own preflight/runtime checks
+- this managed bootstrap is for the Windows/macOS GUI flows; terminal/private MCP-backed commands still run on the interpreter you launched and therefore still need their own preflight/runtime checks
 - the profile and vault GUI entrypoints also auto-detach when they are started from a non-interactive/tool-managed shell on macOS or Windows
 - explicit detached launch uses a transient `.app` wrapper on macOS and prefers `pythonw.exe` or another hidden background process on Windows
 - detached-launch records and logs are stored under `~/.weex-trader-skill/gui-launchers`; the launcher keeps only recent records and trims each `.log` file to 256 KiB
@@ -124,13 +124,56 @@ List only the official simulated futures endpoints:
 python3 scripts/weex_contract_api.py list-endpoints --group sim --pretty
 ```
 
-## Trading Commands
-
-Representative futures order:
+To read Spot account capabilities, select the saved profile for the intended real-trading environment. This signed read requires an API key with Account Details permission:
 
 ```bash
 # Windows users: replace python3 with py -3
-python3 scripts/weex_contract_api.py --profile main place-order --symbol ETHUSDT --side SELL --position-side SHORT --type LIMIT --quantity 0.001 --price 10000 --time-in-force GTC --confirm-live --pretty
+python3 scripts/weex_spot_api.py --profile main call --endpoint spot.account.get_account_balance --pretty
+```
+
+Read `data.canTrade`, `data.canDeposit`, and `data.canWithdraw` when present. Treat missing flags as unknown. These flags describe account capabilities; they do not establish API key write permissions. Use `account.get_account_config` for Futures.
+
+## Funding and Wallet
+
+With a saved profile and an API key with Account Details permission, query the Funding account. Omit `--coin` to return all assets available from the endpoint. Amounts are decimal strings in each asset's units.
+
+```bash
+python3 scripts/weex_spot_api.py --profile main funding-balances --coin USDT --pretty
+```
+
+A Wallet transfer uses the same saved profile's signed account and requires the key's Transfer permission. Set `WEEX_WALLET_ENABLED=true` in the process environment for both preview and confirmation. Wallet is independent of order trading and is available for real funds only. Source and destination must differ; use `FUNDING`, `SPOT`, or `UNIMARGIN` (Futures). The preview shows the exact bound transfer terms and business ID.
+
+```bash
+python3 scripts/weex_spot_api.py --profile main preview-wallet-transfer --from-account-type FUNDING --to-account-type SPOT --coin USDT --amount 1.25 --pretty
+python3 scripts/weex_trade_guard.py confirm-mutation --intent-id '<intent_id>' --risk-signature '<risk_signature>' --trading-mode live --confirm-live --pretty
+```
+
+Preview does not send a transfer. Confirm after the user explicitly accepts those terms. Use `reconcile-intent` on uncertainty: Wallet requires manual review, with no automatic resend or inference from a balance change. The same manual intent slot and audit rules apply.
+
+## Trading Commands
+
+For two-stage mutations, configure a different API route on the saved profile
+before preparing the mutation. A per-command `--base-url` matching the active
+profile route is accepted. An explicit `:443` and an omitted HTTPS port match
+for this comparison; Trader keeps the saved route for preparation, confirmation,
+and transport. Supported HTTPS origin overrides remain available for reads and
+`--dry-run`. A saved API URL with a path prefix is unsupported. If
+`scripts/weex_doctor.py mcp` reports `configure_profile_origin`, verify the intended
+route before updating the profile to its approved HTTPS origin. Trader does not
+rewrite the saved route. If a saved intent no longer matches its route, resolve
+any uncertain outcome before preparing another write.
+
+Prepare a representative futures order:
+
+```bash
+# Windows users: replace python3 with py -3
+python3 scripts/weex_contract_api.py --profile main place-order --symbol ETHUSDT --side SELL --position-side SHORT --type LIMIT --quantity 0.001 --price 10000 --time-in-force GTC --pretty
+```
+
+Show the user the environment, `mutation_preview.risk`, and any `dynamic_scope_notice` from the prepare output. For ordinary orders, include the effective time in force and attached TP/SL conditions when present in `mutation_preview.summary.order`. For standalone TP/SL, show the bound trigger source and threshold, execution mode and any limit price, and the quantity or target order from `mutation_preview.summary.tp_sl`. On modification, omitted execution price and trigger source take the upstream defaults (market execution and contract price). After the user explicitly confirms, submit the same saved intent and risk signature:
+
+```bash
+python3 scripts/weex_trade_guard.py confirm-mutation --intent-id '<intent_id>' --risk-signature '<risk_signature>' --trading-mode live --confirm-live --pretty
 ```
 
 Current contract constraints from the official endpoint pages:
@@ -140,7 +183,7 @@ Current contract constraints from the official endpoint pages:
 - `account.update_leverage_trade` requires at least one of `crossLeverage`, `isolatedLongLeverage`, or `isolatedShortLeverage`.
 - `market.get_funding_rate_history` accepts a maximum start/end span of 7 days.
 - `transaction.get_trade_details` defaults to the latest 7 days when both timestamps are omitted, accepts at most 7 days per request, and supports only trades from the past 365 days.
-- For `transaction.place_tp_sl_order`, `quantity` set to `0` or omitted means TP/SL for the full position. Do not treat an omitted quantity as missing input for an explicit full-position request, and state the full-position effect in the confirmation.
+- For `transaction.place_tp_sl_order`, `quantity` set to `0` or omitted means TP/SL for the full position; omit `executePrice` or set it to `0` for market execution. A limit execution price requires a positive quantity and a regular API key. State the full-position effect in the confirmation and never switch a limit request to market without the user's agreement.
 
 Full-position TP/SL preview using the explicit `0` form:
 
@@ -149,42 +192,54 @@ Full-position TP/SL preview using the explicit `0` form:
 python3 scripts/weex_trade_guard.py preview-tp-sl --profile main --trading-mode live --tp-sl-json '{"symbol":"BTCUSDT","clientAlgoId":"tp-full-1","planType":"TAKE_PROFIT","triggerPrice":"70500","executePrice":"0","quantity":"0","positionSide":"LONG","triggerPriceType":"MARK_PRICE"}' --language en --pretty
 ```
 
-Only after the user gives the exact confirmation returned by that preview, submit the bound intent with `confirm-tp-sl --trading-mode live --intent-id <intent_id> --risk-signature <risk_signature> --confirm-live`.
+After the user confirms the preview, submit the bound intent with `confirm-mutation` as above. The existing `confirm-tp-sl` and `confirm-order` commands remain available for their matching intents.
 
-Representative simulated futures order:
+Prepare a representative simulated futures order:
 
 ```bash
 # Windows users: replace python3 with py -3
-python3 scripts/weex_contract_api.py --profile main place-order --symbol ETHUSDT --side SELL --position-side SHORT --type LIMIT --quantity 0.001 --price 10000 --time-in-force GTC --trading-mode demo --confirm-demo --pretty
+python3 scripts/weex_contract_api.py --profile demo place-order --symbol ETHUSDT --side SELL --position-side SHORT --type LIMIT --quantity 0.001 --price 10000 --time-in-force GTC --trading-mode demo --pretty
 ```
 
-The convenience wrapper accepts normal contract symbols such as `BTCUSDT` or `ETHUSDT` and maps them to the official simulated-order symbol shape before sending `sim.transaction.place_order`. Raw `call --endpoint sim.transaction.place_order` expects you to provide the exact official request body yourself.
+The [WEEX migration](https://www.weex.com/api-doc/products/futures/changelog.md) retired the production `/capi/v3/sim/*` paths on 2026-10-15. For `--trading-mode demo`, Trader uses the profile's independent **Demo Base URL**. For signed requests, a profile on the default official production routes can leave it empty. A saved or environment-provided custom Contract or Spot route requires explicitly saving the demo origin with `weex_profiles_en.py save --profile demo --demo-base-url https://stg-api-sim.weex.tech` for STG, or `https://api-sim.weex.com` for the official simulator. Use credentials for the selected environment. A per-command `--base-url` cannot replace this saved choice. Older profiles with a standard simulator stored in the contract field keep using that address for demo commands unless the Demo Base URL is edited. The CLI keys remain aliases:
 
-Simulated futures balance, position, and order-history reads use the `sim.*` endpoints and do not require a confirmation flag:
+| CLI key | Method and path on either standard simulation origin |
+|---|---|
+| `sim.account.get_account_balance` | `GET /capi/v3/account/balance` |
+| `sim.account.get_all_positions` | `GET /capi/v3/account/position/allPosition` |
+| `sim.transaction.get_order_history` | `GET /capi/v3/order/history` |
+| `sim.transaction.place_order` | `POST /capi/v3/order` |
+
+These origins use native symbols such as `BTCUSDT` and `ENSUSDT`. A generic `call` uses the request body for the selected profile's route. Confirm a demo intent with `--trading-mode demo --confirm-demo`.
+
+The three demo reads do not require a confirmation flag:
 
 ```bash
 # Windows users: replace python3 with py -3
-python3 scripts/weex_contract_api.py --profile main call --endpoint sim.account.get_account_balance --trading-mode demo --pretty
-python3 scripts/weex_contract_api.py --profile main call --endpoint sim.account.get_all_positions --trading-mode demo --pretty
-python3 scripts/weex_contract_api.py --profile main call --endpoint sim.transaction.get_order_history --trading-mode demo --query '{"limit":50}' --pretty
+python3 scripts/weex_contract_api.py --profile demo call --endpoint sim.account.get_account_balance --trading-mode demo --pretty
+python3 scripts/weex_contract_api.py --profile demo call --endpoint sim.account.get_all_positions --trading-mode demo --pretty
+python3 scripts/weex_contract_api.py --profile demo call --endpoint sim.transaction.get_order_history --trading-mode demo --query '{"limit":50}' --pretty
 ```
 
-For raw contract calls, `--profile is a global argument`; place it before `call`, then use `--endpoint <key>` for the official endpoint key. The client uses each endpoint's generated `request_transport` and rejects query fields sent in a documented JSON body or body fields sent in a documented query. `USER_DATA` POST endpoints are read-only queries and do not require a trade confirmation flag; `TRADE` endpoints still require the matching live or demo confirmation flag.
+For allowlisted contract endpoint-key calls, --profile is a global argument; place it before `call`, then use `--endpoint <key>` for the official endpoint key. The client maps that key to a typed MCP tool, uses the generated `request_transport`, and rejects query fields sent in a documented JSON body or body fields sent in a documented query. `USER_DATA` POST endpoints are read-only queries. `TRADE` endpoints prepare a saved intent; pass the matching live or demo confirmation flag to the separate `confirm-mutation` command.
 
-For simulated futures order history, omit `symbol` unless you are using an officially accepted simulated symbol filter for that endpoint. Querying without `symbol` avoids normal-symbol filters such as `BTCUSDT` being rejected by the demo history API.
+Standard simulated order history supports native symbols and at most 100 rows per page. For legacy test routes, omit `symbol` unless using an accepted legacy filter.
 
-Use `--dry-run` when you need to inspect the signed request without sending a mutating request:
+Use `--dry-run` when you need a redacted, zero-network request description. The
+CLI maps the legacy endpoint to a typed tool and calls the MCP Core library
+descriptor; it does not load Vault credentials, generate a timestamp or
+exchange signature, construct a Local service, or send a request:
 
 ```bash
 # Windows users: replace python3 with py -3
-python3 scripts/weex_contract_api.py --profile main place-order --symbol BTCUSDT --side BUY --position-side LONG --type MARKET --quantity 0.001 --trading-mode demo --confirm-demo --dry-run --pretty
+python3 scripts/weex_contract_api.py --profile demo place-order --symbol BTCUSDT --side BUY --position-side LONG --type MARKET --quantity 0.001 --trading-mode demo --dry-run --pretty
 ```
 
-Representative spot order:
+Prepare a representative spot order:
 
 ```bash
 # Windows users: replace python3 with py -3
-python3 scripts/weex_spot_api.py --profile main place-order --symbol ETHUSDT --side BUY --order-type LIMIT --quantity 0.001 --price 999 --time-in-force GTC --confirm-live --pretty
+python3 scripts/weex_spot_api.py --profile main place-order --symbol ETHUSDT --side BUY --order-type LIMIT --quantity 0.001 --price 999 --time-in-force GTC --pretty
 ```
 
 Current convenience wrappers:
@@ -192,33 +247,107 @@ Current convenience wrappers:
 - Spot: `ticker`, `place-order`
 - Futures: `ticker`, `poll-ticker`, `place-order`, `cancel-order`
 
-For broader spot or futures cancel/query/history flows, use the generic `call` command with the bundled endpoint catalogs.
+For broader spot or futures cancel/query/history flows, use the allowlisted `call` compatibility command with the bundled endpoint catalogs and typed MCP mappings.
+
+For Spot transfer records (`spot.account.transfer_records`), `after` is the lower bound and `before` is the upper bound. Supply Unix milliseconds aligned to whole seconds (multiples of 1000). Trader rejects other values; dry-run describes seconds as strings using the downstream field names.
+
+## Installing the verified MCP wheel
+
+Trader checks whether the installed MCP package matches the version and hashes pinned by the installed Skill. Preflight reports a missing or mismatched package without installing it. An older matching pair does not check for newer releases.
+
+For the current `weex-mcp 0.1.0` candidate, use the source commit and wheel SHA-256 recorded in the [artifact pin](mcp-capability-mapping.json). The version in the filename alone does not identify a matching wheel.
+
+For an unpublished candidate, obtain the matching Skill and verified wheel together. A release bundle places the wheel beside the Trader Skill's `requirements.lock`. From that directory, use the same Python interpreter for setup and the offline check:
+
+```bash
+python3 scripts/weex_runtime_setup.py --pretty
+python3 scripts/weex_contract_api.py call --endpoint market.get_server_time --dry-run --pretty
+```
+
+For a source-only installation, run `python3 -m pip install --require-hashes -r requirements.lock` from the Trader Skill directory, then install the supplied wheel with `python3 scripts/weex_runtime_setup.py --mcp-wheel /absolute/path/to/weex_mcp-WHEEL.whl --pretty`. Rerun full setup or the offline check above to verify the installed pair. Full setup returns an error if the pinned MCP package or contract is missing or mismatched. On Windows use the same `py -3` or virtual-environment interpreter throughout. The MCP install uses only the local wheel, checks the pinned SHA-256, and replaces any existing MCP package in that interpreter. Locked Python dependencies still need an index or a local wheelhouse; for an offline wheelhouse set `PIP_NO_INDEX=1` and `PIP_FIND_LINKS` to its path. Before importing MCP, Trader verifies the installed files against the hashes derived from the wheel.
+
+Trader uses the pinned MCP SDK's `embedded` mode in its own process; Skills do
+not need to set `WEEX_MCP_PROFILE`.
+`WEEX_MCP_PROFILE=broker_server` does not enable Broker OAuth in Trader or its
+Skills. Run a Broker server in a separate Python environment and keep the
+Trader interpreter on its verified wheel.
+
+### Recover a manual preview after an upgrade
+
+Use this procedure only when the pinned `embedded` MCP package and manifest pass preflight but manual preview reports `intent_contract_unsupported` or “Manual mutation records do not match the current MCP contract.” An updated wheel or an occupied preview slot alone does not require recovery. Trader cannot migrate mismatched records with `discard-preview` or `reconcile-intent`.
+
+Diagnose read-only first. Archive local records only with the user's authorization for this recovery.
+
+1. Check that no dispatch is in progress before stopping idle old Trader processes. If any Trader or Monitor caller can still write to the shared state directory, or you cannot establish exclusive access, leave the files in place. Use the same Trader launcher and `WEEX_TRADER_SKILL_HOME` (default `~/.weex-trader-skill`) to locate `order-intent.json` and `manual-mutation-intent-audit.jsonl`. Keep their contents private.
+2. Validate the files that exist using the identified previous Skill/MCP contract. If that contract or the evidence cannot be verified, stop.
+   - If the audit journal exists, validate every entry, including its digest and the recorded intent binding. A valid, previously authorized archive with an unknown outcome stays unknown. If only the journal exists, verify it without creating an active intent.
+   - If an active intent exists, check its effective state under the previous contract, including any matching audit entry that supersedes the active file. Proceed only if a matching valid audit entry establishes a terminal outcome or a previously authorized archive, or if the previous contract and available evidence prove the intent never entered dispatch. That proof of no dispatch is required when only the active file exists.
+   - For a potentially sent action that still needs checking, query read-only with the original saved account, market, environment, and exact order identity. An exchange read cannot substitute for the required local audit evidence. An expired preview or a missing order on an incomplete query cannot prove that nothing was sent. If a relevant outcome remains unresolved without a valid prior archive, or any evidence is missing, invalid, or conflicting, leave the files in place.
+3. Save byte-for-byte copies of the existing files in a dated, owner-only backup directory outside the active paths. Verify the copies and confirm the originals have not changed before removing any file from its active path. Only archive files that exist. If any move fails, keep or restore the originals and leave originally absent files absent. Do not rewrite records or digests, remove lock files, or change profiles, Vault, or automatic strategy state.
+4. Report the backup location and retry only the requested preview with the current pinned pair and intended profile and environment. Do not resend an old action or reuse its confirmation. A new submission still requires confirmation of the fresh preview. Replacement monitor tasks and automated strategy authorizations follow their own confirmation flows.
 
 ## Aggregation And Trade Guard
 
-Private normalized payloads accept `--trading-mode live|demo`. Demo mode is futures-only and uses the official `sim.*` balance, all-position, and historical-order endpoints. Missing simulated futures equivalents for fills, bills, open orders, conditional orders, and TP/SL state are reported through `partial=true` and `degraded_reasons`; the aggregator does not call live endpoints to fill those gaps.
-When WEEX simulated endpoints return symbols in the simulated-order shape, normalized payloads map them back to the normal contract symbol shape, for example `BTCUSDT`, so downstream analysis and monitor matching stay consistent.
+Private normalized payloads accept `--trading-mode live|demo`. Demo mode is futures-only. The `sim.*` read aliases use the routes bound to the selected simulation profile. Missing simulated futures equivalents for fills, bills, open orders, conditional orders, and TP/SL state are reported through `partial=true` and `degraded_reasons`; the aggregator does not call live endpoints to fill those gaps.
+The aggregator preserves native symbols from standard simulation origins. It normalizes aliases returned by legacy test routes before downstream analysis and monitor matching.
+
+For the first 30-day real trading futures profile window, Trader reads the full order history in contiguous windows of at most seven days, paginates each, and combines the results. A failed window stops profile collection. Other time ranges and demo collection retain their own policies.
 
 ```bash
 # Windows users: replace python3 with py -3
-python3 scripts/weex_trade_data_aggregator.py collect-account-risk --profile main --market futures --trading-mode demo --symbol BTCUSDT --pretty
-python3 scripts/weex_trade_data_aggregator.py collect-order-risk --profile main --market futures --trading-mode demo --order-json '{"symbol":"BTCUSDT","side":"BUY","position_side":"LONG","order_type":"MARKET","quantity":"0.001"}' --pretty
+python3 scripts/weex_trade_data_aggregator.py collect-account-risk --profile demo --market futures --trading-mode demo --symbol BTCUSDT --pretty
+python3 scripts/weex_trade_data_aggregator.py collect-order-risk --profile demo --market futures --trading-mode demo --order-json '{"symbol":"BTCUSDT","side":"BUY","position_side":"LONG","order_type":"MARKET","quantity":"0.001"}' --pretty
 ```
 
-`weex_trade_guard.py` binds `trading_mode`, `environment`, profile, market, order preview, and alerts into the pending intent risk signature. Preview first, then confirm with the matching environment flag from the latest preview output.
+`weex_trade_guard.py` stores the exact MCP PreparedMutation and uses its `prepared_artifact_digest` as the user-facing `risk_signature` alias. Preview first, then confirm with the matching intent ID, digest, and environment flag from the latest preview output. The Skill issues the grant; MCP dispatch alone claims and finalizes it.
+Use `--timeout SECONDS` on `confirm-mutation`, `confirm-order`, or `confirm-tp-sl` to set the confirmation request timeout. Repeat the option on confirmation if you also used it for preview. The timeout is a transport setting and does not change the saved intent or its signature.
+Manual previews have a fixed maximum confirmation window of 300 seconds. Use `expires_at` from the preview as the actual deadline, which may be earlier. `preview-order` and `preview-tp-sl` accept a saved Profile name or ID in `--profile`. Both accept `--ttl-seconds 300` for CLI compatibility and reject other values.
 Private account, order, cancel, TP/SL, and order-query outputs include `user_environment_prefix` whenever the command has environment context. Natural-language summaries must put that prefix on the first line before describing balances, positions, submitted orders, order status, or order history.
 
 ```bash
 # Windows users: replace python3 with py -3
-python3 scripts/weex_trade_guard.py preview-order --profile main --market futures --trading-mode demo --order-json '{"symbol":"BTCUSDT","side":"BUY","position_side":"LONG","order_type":"MARKET","quantity":"0.001"}' --language en --pretty
-python3 scripts/weex_trade_guard.py confirm-order --trading-mode demo --intent-id <intent_id> --risk-signature <risk_signature> --confirm-demo --pretty
+python3 scripts/weex_trade_guard.py preview-order --profile demo --market futures --trading-mode demo --order-json '{"symbol":"BTCUSDT","side":"BUY","position_side":"LONG","order_type":"MARKET","quantity":"0.001"}' --language en --pretty
+python3 scripts/weex_trade_guard.py confirm-mutation --intent-id '<intent_id>' --risk-signature '<risk_signature>' --trading-mode demo --confirm-demo --pretty
+python3 scripts/weex_trade_guard.py reconcile-intent --intent-id '<intent_id>' --language en --pretty
 ```
 
 For live order confirmation, use `--trading-mode live --confirm-live`. A live intent cannot be confirmed with `--confirm-demo`, and a demo intent cannot be confirmed with `--confirm-live`.
 
+If you decide not to proceed, discard the matching unconfirmed preview locally to free the slot:
+
+```bash
+python3 scripts/weex_trade_guard.py discard-preview --intent-id '<intent_id>' --risk-signature '<risk_signature>' --pretty
+```
+
+This command only accepts an unclaimed preview with no grant. To handle a claimed or uncertain operation, use `reconcile-intent`.
+
+Terminal and resolved outcomes are appended and fsynced to the owner-only audit journal before the single manual slot becomes replaceable. A regular `reconcile-intent` uses the stored MCP template; never pass or invent an outcome, order ID, or evidence. For a single placement with an unknown outcome, `archive_preview` requires a uniquely matching order candidate. For other mutations with unknown outcomes, it requires validated MCP read evidence or a validated reason for manual review. Review the preview against the saved account and trading mode before explicitly confirming local archival:
+
+```bash
+python3 scripts/weex_trade_guard.py reconcile-intent --intent-id '<intent_id>' --confirm-archive --archive-digest '<archive_digest>' --pretty
+```
+
+Trader reads the evidence again and requires it to match the preview. The private audit journal preserves the `UNRESOLVED` or `MANUAL_REVIEW_REQUIRED` outcome before the slot is released. An archive confirms no exchange outcome and cannot revive the old grant. Do not resend the original action. Missing or changed evidence, failed reads, and audit failures keep the slot blocked.
+
+Original REST intents did not record whether a request started. If one is found, Trader protects the local `order-intent.json` and keeps it for manual review. Stop older Trader processes first. Use the saved profile, mode, symbol and available order identity to check exchange history. Keep the active slot blocked if the outcome cannot be determined. After verifying the outcome, archive the original file privately outside the active slot before creating a new preview.
+
 ## Automated Strategy Authorization
 
-This is a saved-profile, real-trading-only JSON facade. It does not accept raw API credentials, demo trading, arbitrary state paths, direct database fields, or caller-supplied trusted risk/amount/exchange facts. Put one request object in a local JSON file or send it on stdin with `--input -`. Input is limited to 1 MiB, and duplicate JSON keys and unknown fields are rejected. `grant-authorization`, `submit-auto`, `resolve-auto-usage`, and `enable-auto-trading-after-restore` require `--confirm-live` for their live state transition.
+A pending request and its authorization bind to the saved profile's current
+credential set. After replacing credentials, or when upgrading an older
+authorization that has no credential binding, request and confirm a fresh
+authorization. Historical records remain readable; an order missing on the
+current account does not release quota for an unbound historical usage.
+
+Stored automatic-trading records remain visible locally. To update a record
+through exchange reconciliation, its original credential and route must match
+the current 0.1.0 gateway binding. If they do not match, review the original
+account manually; Trader cannot settle the record using another binding. Replaying the same request with the same authorization
+and idempotency key returns its recorded state before checking Vault or
+requiring authorization for a new send.
+
+
+Strategy commands use a saved profile in real trading mode. They do not accept raw API credentials, demo trading, arbitrary state paths, direct database fields, or caller-supplied trusted risk/amount/exchange facts. Put one request object in a local JSON file or send it on stdin with `--input -`. Input is limited to 1 MiB, and duplicate JSON keys and unknown fields are rejected. `grant-authorization`, `submit-auto`, `resolve-auto-usage`, and `enable-auto-trading-after-restore` require `--confirm-live` for their live state transition.
 
 Register a stable strategy identity. Reuse the returned `strategy_id` after a rename or restart; do not reuse it for a copied strategy:
 
@@ -270,7 +399,9 @@ Granting is a local authorization mutation; it does not itself call WEEX. A stra
 python3 scripts/weex_auto_trade.py submit-auto --input @submit-auto.json --confirm-live --pretty
 ```
 
-The guard injects opaque client order IDs after all legs pass preflight and quota reservation. Spot quantity must be an exact Decimal multiple of official `stepSize` and remain within `minTradeAmount`/`maxTradeAmount`. Spot BUY checks the matching quote asset's available U value; Spot SELL checks the matching base asset's available quantity. Futures valuation uses `quantity * price * max(1, contractVal)` when the official quantity unit cannot be proven uniquely, then applies leverage and fee bounds; the result is a conservative upper-bound estimate, not exact exchange margin. The strategy must not write SQLite, calculate trusted quota with AI output, split a submitted group, retry a submitted request, or bypass manual fallback. Pre-submit hard failures produce a bound local `auto_fallback` intent and exception event without calling WEEX. A result of `REVIEW_REQUIRED` means a request may have reached WEEX; it never produces a manual retry intent.
+The guard injects opaque client order IDs after all legs pass preflight and quota reservation. Spot quantity must be an exact Decimal multiple of official `stepSize` and remain within `minTradeAmount`/`maxTradeAmount`. Spot BUY checks the matching quote asset's available U value; Spot SELL checks the matching base asset's available quantity. Spot batches check the combined BUY cost and SELL quantity against the lowest available balances observed for their respective assets, without counting proceeds from other legs. Futures valuation uses `quantity * price * max(1, contractVal)` when the official quantity unit cannot be proven uniquely, then applies leverage and the fee estimate. The strategy must not write SQLite, calculate trusted quota with AI output, split a submitted group, retry a submitted request, or bypass manual fallback. Pre-submit failures that require manual confirmation record an exception event without sending an order to WEEX. An inactive authorization, a scope mismatch, or a quota refusal leaves the manual slot untouched; start a manual preview explicitly if you want to proceed. Other eligible fallbacks can prepare a bound local manual preview only when the manual slot is free. A known slot conflict preserves the original reason and adds `manual_preview_deferred`; inspect the pending confirmation before preparing another preview. A result of `REVIEW_REQUIRED` means a request may have reached WEEX; it never produces a manual retry intent.
+
+For Futures orders, the signed pre-submit `account.get_commission_rate` read must match the order's account and symbol. If both API maker and taker rates are valid, quota uses the larger of those two rates. If the read succeeds but either API rate is missing or invalid, quota keeps the existing conservative maximum of available public symbol and signed account rates, calculated separately for maker and taker. A failed read still follows the manual preview and confirmation flow. This is an estimate at submission time; the fee charged at execution can differ. Spot valuation is unchanged.
 
 The automatic operation catalog is limited to `spot.order.place_order`, `spot.order.bulk_order`, `transaction.place_order`, `transaction.place_orders_batch`, `transaction.place_pending_order`, and `transaction.place_tp_sl_order`. Authorization follows the official `SPOT`/`FUTURES` module. Full-position TP/SL (`quantity` `0` or omitted), unproven reduce-only semantics, incomplete risk or valuation facts, product/asset-rule failures, scope/quota failures, state conflicts, and unknown operations return to the normal preview/confirmation path before any WEEX write. Authorizations containing the removed expanded-scope fields are retained for audit after migration but fail with `AUTHORIZATION_SCOPE_REAUTHORIZATION_REQUIRED`; create and explicitly grant a new V1.1 scope instead of editing the database. A leg that is explicitly rejected and proven not created returns `RELEASED` with sanitized `error_code` (maximum 128 characters) and `error_message` (control whitespace normalized, maximum 512 characters); the same fields are stored in its `USAGE_RELEASED` event without the raw response. Error text is display evidence only and does not decide whether release is safe.
 
@@ -292,7 +423,7 @@ python3 scripts/weex_auto_trade.py event-list --input @strategy.json --pretty
 python3 scripts/weex_auto_trade.py revoke-authorization --input @revoke-authorization.json --pretty
 ```
 
-`revoke-authorization` blocks new reservations for that strategy and retains all six-table history. `retire-strategy` also revokes its active authorization and prevents new authorization requests for that strategy identity. Neither command cancels, retries, or amends an exchange order.
+`revoke-authorization` blocks new reservations for that strategy and retains its usage, grant, and audit history. `retire-strategy` also revokes its active authorization and prevents new authorization requests for that strategy identity. Neither command cancels, retries, or amends an exchange order.
 
 Accepted conservative quota and exchange fill facts are separate ledgers. `reconcile-auto-order` accepts only the local order identity; the facade resolves its saved profile, module, symbol, client ID, and WEEX order ID, then calls the bundled official read-only order/trade endpoints. It does not accept caller-supplied exchange status, fill, fee, or source fields.
 
@@ -318,6 +449,20 @@ To rebuild local spot and futures REST definitions from the current WEEX V3 docs
 # Windows users: replace python3 with py -3
 python3 scripts/generate_weex_api_definitions.py --product all
 ```
+
+## Automatic Authorization Database Migration
+
+```bash
+python3 scripts/weex_auto_trade.py migration-status --pretty
+```
+
+This command reads the existing database version without creating state. `NOT_INITIALIZED` means there is no existing database; `CURRENT` means no upgrade is needed. If it reports `MIGRATION_REQUIRED`, stop existing automated submissions and notification workers before explicitly running:
+
+```bash
+python3 scripts/weex_auto_trade.py migrate-state --pretty
+```
+
+Neither command takes request JSON, a saved profile, or a live confirmation flag. Ordinary commands require the current schema and do not upgrade an existing database at startup. Migration retains an owner-only copy of the previous database, validates the upgraded copy, and then switches the active path. Preserve the old copy for rollback evidence; do not overwrite new v6 activity with it.
 
 ## Automatic Authorization Database Snapshot And Restore
 
@@ -355,7 +500,7 @@ Choose a count from 1 through 100 by adding `"retention_count":3` to the request
 - Each Trader-managed index record contains exactly six fields: immutable `snapshot_id`, UTC `created_at`, managed `relative_path`, `database_schema_version`, `size_bytes`, and lowercase SHA-256 `sha256`. Size, digest, and the database's actual `user_version` must match before restore. Serialize snapshot creation and order managed regular snapshots by `created_at`, then `snapshot_id`; do not use file mtime or a caller-supplied filename.
 - Delete the oldest managed regular snapshots only after the new snapshot is successfully published, until the number of managed regular snapshots is no greater than the requested retention count. A creation, validation, index, disk, or publish failure must delete zero old snapshots; do not delete an old snapshot first to free space.
 - If deletion fails after publication, keep the new snapshot and every undeleted older snapshot, return `retention_status=INCOMPLETE` with the actual retained count and warning, and do not roll back the new snapshot, automatically retry deletion, or skip the failed oldest item to delete newer items.
-- The active authorization database, its six-table history, preserved pre-restore database evidence, temporary/failed files, and unknown files do not count toward retention and must never be deleted by snapshot rotation.
+- The active authorization database, its history, preserved pre-migration and pre-restore database evidence, temporary/failed files, and unknown files do not count toward retention and must never be deleted by snapshot rotation.
 
 ### Restore
 
@@ -372,17 +517,21 @@ python3 scripts/weex_auto_trade.py restore-state --input @restore-state.json --p
 1. For every syntactically valid restore attempt, enable the kill switch before reading the index or resolving the snapshot ID. Unknown IDs, malformed indexes, unsupported versions, checksum failures, and later restore failures therefore leave automatic trading disabled.
 2. Import the selected snapshot into a new temporary database in the active database directory. Do not overwrite the active database in place.
 3. Validate owner-only permissions and the supported schema/`user_version`.
-4. Run `integrity_check`, `foreign_key_check`, and all authorization business-invariant checks.
+4. Run `integrity_check`, `foreign_key_check`, and all authorization business-invariant checks. Verify that every unresolved usage has a locally verifiable original account binding or existing proof that the write was never sent. An unclaimed `ISSUED` grant in a snapshot is insufficient because the active ledger may have dispatched it later.
 5. Prepare the restored database so snapshot ACTIVE authorizations cannot resume automatically. They require fresh user authorization.
-6. Keep RESERVED and REVIEW_REQUIRED records for manual reconciliation. Do not release or consume them automatically.
+6. Keep RESERVED and REVIEW_REQUIRED records for recovery. Do not settle them as part of restore.
 7. Preserve the current database as isolated rollback and audit evidence. Never merge the two authorization or quota ledgers.
 8. Atomically switch the active path only after every validation and restore-safety step succeeds.
-9. Keep automatic trading disabled after the switch. A user must create fresh authorizations after the kill-switch timestamp for every strategy that should resume, manually resolve every restored RESERVED/REVIEW_REQUIRED record from verified evidence, and explicitly enable automatic trading before any automatic order can resume. Logically expired or pre-switch ACTIVE rows never satisfy this gate.
+9. Keep automatic trading disabled after the switch. A user must create fresh authorizations after the kill-switch timestamp for every strategy that should resume, resolve records that remain RESERVED/REVIEW_REQUIRED after local recovery, and explicitly enable automatic trading before any automatic order can resume. Logically expired or pre-switch ACTIVE rows never satisfy this gate.
 10. Never query, retry, cancel, amend, recreate, or otherwise act on exchange orders automatically as part of restore.
 
-A successful response uses `status=STATE_RESTORED_DISABLED`, reports how many ACTIVE authorizations were revoked, how many pending requests were rejected, how many RESERVED/REVIEW_REQUIRED records need manual reconciliation, and the owner-only pre-restore evidence path. The persistent `auto-trade/automatic-trading.disabled` file blocks both single-leg and submission-group reservations. Do not delete or edit it manually. A newly created authorization does not clear this latch by itself. Before explicit enable, grant/ensure/list still show the truthful authorization `status=ACTIVE`, but `next_action` is `RESOLVE_AUTO_USAGE_AND_ENABLE_AUTO_TRADING_AFTER_RESTORE` while unresolved usage remains and `ENABLE_AUTO_TRADING_AFTER_RESTORE` after it is cleared. Only successful explicit enable changes it to `SUBMIT_ALLOWED`. A `SUBMISSION_STATE_UNCERTAIN` latch instead returns `INSPECT_AND_RECONCILE_MANUALLY`.
+`RESTORE_ACCOUNT_BINDING_UNAVAILABLE` means the snapshot has unresolved usage that cannot be handled by the supported recovery path. The response identifies the snapshot, its original schema version, and the number of blocked usage records. The current ledger and snapshot remain in place, and automatic trading remains paused. Choose a recoverable snapshot or inspect the current ledger and the original exchange account before proceeding. Do not resubmit unresolved orders or infer an original binding from the current profile. A snapshot containing only terminal usage can still be restored after migration.
+
+A successful response uses `status=STATE_RESTORED_DISABLED`, reports how many ACTIVE authorizations were revoked, how many pending requests were rejected, how many RESERVED/REVIEW_REQUIRED records remain at restore time, and the owner-only pre-restore evidence path. The persistent `auto-trade/automatic-trading.disabled` file blocks both single-leg and submission-group reservations. Do not delete or edit it manually. A newly created authorization does not clear this latch by itself. Before explicit enable, grant/ensure/list still show the truthful authorization `status=ACTIVE`, but `next_action` is `RESOLVE_AUTO_USAGE_AND_ENABLE_AUTO_TRADING_AFTER_RESTORE` while unresolved usage remains and `ENABLE_AUTO_TRADING_AFTER_RESTORE` after it is cleared. Only successful explicit enable changes it to `SUBMIT_ALLOWED`. A `SUBMISSION_STATE_UNCERTAIN` latch instead returns `INSPECT_AND_RECONCILE_MANUALLY`.
 
 For each unresolved usage, run `resolve-auto-usage` with only the usage identity below. The facade performs the official read-only WEEX query itself; it rejects caller-supplied outcome, evidence source, and order ID fields. Only a complete, unique result bound to the local usage and order mapping can resolve the record. A timeout, disconnect, ambiguous result, mismatched client/order ID, or unsupported Futures client-ID lookup remains `REVIEW_REQUIRED`.
+
+An order missing from a read-only query is not proof of rejection or non-delivery. Automatic quota release requires either verified local no-send evidence or a verified whole-request denial recorded with the terminal grant in the same ledger transaction. A rejection label by itself is not proof of non-delivery and does not release quota. For partial results, record verified accepted legs and retain reservations for other legs without proof. Recovery does not send or retry orders.
 
 ```json
 {"profile":"main","strategy_id":"<strategy_id>","usage_id":"<usage_id>"}
@@ -392,7 +541,7 @@ For each unresolved usage, run `resolve-auto-usage` with only the usage identity
 python3 scripts/weex_auto_trade.py resolve-auto-usage --input @resolve-auto-usage.json --confirm-live --pretty
 ```
 
-The official provider chooses `ACCEPTED` only when the matching WEEX order is proven and chooses `RELEASED` only when the matching order is definitively absent; those fields are never accepted from JSON. After all unresolved records are handled, at least one post-switch authorization is ACTIVE, and no pre-switch or logically expired authorization remains ACTIVE, explicitly clear the restore latch:
+The official provider can establish `ACCEPTED` only from a matching WEEX order on its original bound account. Outcomes and order IDs are never accepted from JSON. After all unresolved records are handled, at least one post-switch authorization is ACTIVE, and no pre-switch or logically expired authorization remains ACTIVE, explicitly clear the restore latch:
 
 ```json
 {"profile":"main"}

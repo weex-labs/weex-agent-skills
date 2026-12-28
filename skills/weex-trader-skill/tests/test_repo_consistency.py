@@ -45,6 +45,12 @@ TROUBLESHOOTING_REFERENCE = ROOT / "references" / "troubleshooting.md"
 TRADE_DATA_SCHEMA_REFERENCE = ROOT / "references" / "trade-data-schema.md"
 CONTRACT_API_DEFINITIONS_REFERENCE = ROOT / "references" / "contract-api-definitions.md"
 PARTNER_API_DEFINITIONS = ROOT / "references" / "partner-api-definitions.json"
+MCP_CAPABILITY_MAPPING = ROOT / "references" / "mcp-capability-mapping.json"
+MCP_GATEWAY = ROOT / "scripts" / "weex_mcp_gateway.py"
+MCP_READ_FACADE = ROOT / "scripts" / "weex_mcp_read_compat.py"
+MCP_TRADE_FACADE = ROOT / "scripts" / "weex_mcp_trade_compat.py"
+MCP_PARTNER_FACADE = ROOT / "scripts" / "weex_mcp_partner_compat.py"
+MCP_AUTO_TRADE_AUTHORIZER = ROOT / "scripts" / "weex_mcp_auto_trade.py"
 SPOT_API_DEFINITIONS = ROOT / "references" / "spot-api-definitions.json"
 SPOT_API_DEFINITIONS_MD = ROOT / "references" / "spot-api-definitions.md"
 CONTRACT_API_SCRIPT = ROOT / "scripts" / "weex_contract_api.py"
@@ -168,6 +174,252 @@ def load_api_definition_generator():
 
 
 class RepoConsistencyTests(unittest.TestCase):
+    def test_trader_business_runtime_has_no_direct_rest_or_exchange_signing_owner(self) -> None:
+        business_files = (
+            ROOT / "scripts" / "weex_contract_api.py",
+            ROOT / "scripts" / "weex_spot_api.py",
+            ROOT / "scripts" / "weex_partner_api.py",
+            ROOT / "scripts" / "weex_auto_trade_runtime.py",
+            ROOT / "scripts" / "weex_trade_guard.py",
+        )
+        forbidden = (
+            "open_weex_request",
+            "urlopen(",
+            "request.Request(",
+            "hmac.new(",
+            ".send(prepared",
+        )
+        for path in business_files:
+            source = path.read_text(encoding="utf-8")
+            for marker in forbidden:
+                with self.subTest(path=path.name, marker=marker):
+                    self.assertNotIn(marker, source)
+
+        for path in (
+            ROOT / "scripts" / "weex_contract_api.py",
+            ROOT / "scripts" / "weex_spot_api.py",
+        ):
+            source = path.read_text(encoding="utf-8")
+            self.assertIn("describe_request", source)
+            self.assertNotIn("def prepare_request", source)
+            self.assertNotIn("def send", source)
+            method = source.split("    def describe_request(", 1)[1].split(
+                "\n\ndef output_json",
+                1,
+            )[0]
+            self.assertIn("mcp_trade_facade.describe", method)
+            self.assertIn("mcp_read_facade.describe", method)
+            self.assertNotIn("endpoint.path", method)
+            self.assertNotIn("self.base_url", method)
+            self.assertNotIn("urlencode", method)
+
+        partner = (ROOT / "scripts" / "weex_partner_api.py").read_text(
+            encoding="utf-8"
+        )
+        for removed_owner in (
+            "def sign_request",
+            "def prepare_signed_request",
+            "def _default_open",
+            "def _read_response",
+            "def normalize_http_result",
+        ):
+            self.assertNotIn(removed_owner, partner)
+
+        url_policy = (ROOT / "scripts" / "weex_url_policy.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("urllib.request", url_policy)
+        self.assertNotIn("from urllib import request", url_policy)
+        self.assertNotIn("open_weex_request", url_policy)
+
+        network_import_allowlist = {
+            "generate_weex_api_definitions.py",
+            "weex_gui_bootstrap.py",
+        }
+        hmac_import_allowlist = {
+            "weex_mcp_auto_trade.py",
+            "weex_mcp_gateway.py",
+        }
+        for path in (ROOT / "scripts").glob("*.py"):
+            source = path.read_text(encoding="utf-8")
+            if "import requests" in source or "import urllib.request" in source:
+                self.assertIn(path.name, network_import_allowlist)
+            if "import hmac" in source:
+                self.assertIn(path.name, hmac_import_allowlist)
+
+        bootstrap = (ROOT / "scripts" / "weex_gui_bootstrap.py").read_text(
+            encoding="utf-8"
+        )
+        generator = (
+            ROOT / "scripts" / "generate_weex_api_definitions.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("urllib.request.urlopen", bootstrap)
+        self.assertIn("requests.get", generator)
+
+    def test_manifest_and_file_index_register_mcp_capability_mapping(self) -> None:
+        self.assertTrue(MCP_CAPABILITY_MAPPING.exists())
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        file_index = json.loads(FILE_INDEX.read_text(encoding="utf-8"))
+        mapping_path = "references/mcp-capability-mapping.json"
+
+        self.assertEqual(manifest["routing"]["compatibility"]["mcp_capability_mapping"], mapping_path)
+        self.assertIn(mapping_path, file_index["file_guide"])
+        self.assertIn("79", file_index["file_guide"][mapping_path]["role"])
+
+    def test_manifest_and_file_index_register_candidate_mcp_boundary_contract(self) -> None:
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        file_index = json.loads(FILE_INDEX.read_text(encoding="utf-8"))
+        skill_text = SKILL.read_text(encoding="utf-8")
+        expected = {
+            "mcp_boundary_contract": "references/mcp-boundary-contract-v2.json",
+            "mcp_boundary_contract_v1": "references/mcp-boundary-contract-v1.json",
+            "manual_mutation_intent_contract": "references/manual-mutation-intent-v2.json",
+            "mcp_compat_field_inventory": "references/mcp-compat-field-inventory-v1.json",
+            "mcp_compat_field_source_matrix": "references/mcp-compat-field-source-matrix-v1.json",
+            "mcp_boundary_contract_validator": "scripts/validate_mcp_boundary_contract.py",
+            "mcp_boundary_pair_validator": "scripts/verify_mcp_boundary_pair.py",
+        }
+
+        for key, path in expected.items():
+            with self.subTest(key=key):
+                self.assertEqual(manifest["routing"]["compatibility"][key], path)
+                self.assertIn(path, file_index["file_guide"])
+                self.assertTrue((ROOT / path).is_file())
+        validator_index = file_index["file_guide"][
+            expected["mcp_boundary_contract_validator"]
+        ]
+        self.assertIn("historical source-evidence", validator_index["role"])
+        self.assertIn(
+            "--verify-current-source-evidence",
+            validator_index["surface"],
+        )
+        self.assertEqual(
+            manifest["read_order"]["open_if_needed"]["mcp_boundary_contract"],
+            expected["mcp_boundary_contract"],
+        )
+        self.assertEqual(
+            manifest["read_order"]["open_if_needed"]["mcp_boundary_contract_v1"],
+            expected["mcp_boundary_contract_v1"],
+        )
+        self.assertEqual(
+            manifest["read_order"]["open_if_needed"][
+                "manual_mutation_intent_contract"
+            ],
+            expected["manual_mutation_intent_contract"],
+        )
+        self.assertEqual(
+            manifest["read_order"]["open_if_needed"]["mcp_boundary_validator"],
+            expected["mcp_boundary_contract_validator"],
+        )
+        self.assertEqual(
+            manifest["read_order"]["open_if_needed"]["mcp_boundary_pair_validator"],
+            expected["mcp_boundary_pair_validator"],
+        )
+        self.assertIn("references/mcp-boundary-contract-v2.json", skill_text)
+        self.assertIn("references/manual-mutation-intent-v2.json", skill_text)
+        self.assertIn("references/mcp-boundary-contract-v1.json", skill_text)
+        self.assertIn("immutable historical and superseded evidence", skill_text)
+        self.assertIn("current unpublished `embedded` candidate contract", skill_text)
+        self.assertIn("validate_mcp_boundary_contract.py", skill_text)
+        self.assertIn("verify_mcp_boundary_pair.py", skill_text)
+
+    def test_manifest_and_file_index_register_local_mcp_readiness_without_lockfile_dependency(self) -> None:
+        self.assertTrue(MCP_GATEWAY.exists())
+        self.assertTrue(MCP_READ_FACADE.exists())
+        self.assertTrue(MCP_TRADE_FACADE.exists())
+        self.assertTrue(MCP_PARTNER_FACADE.exists())
+        self.assertTrue(MCP_AUTO_TRADE_AUTHORIZER.exists())
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        file_index = json.loads(FILE_INDEX.read_text(encoding="utf-8"))
+        skill_text = SKILL.read_text(encoding="utf-8")
+        gateway_path = "scripts/weex_mcp_gateway.py"
+        read_facade_path = "scripts/weex_mcp_read_compat.py"
+        trade_facade_path = "scripts/weex_mcp_trade_compat.py"
+        partner_facade_path = "scripts/weex_mcp_partner_compat.py"
+        auto_authorizer_path = "scripts/weex_mcp_auto_trade.py"
+
+        self.assertEqual(
+            manifest["routing"]["compatibility"]["local_mcp_gateway"],
+            gateway_path,
+        )
+        self.assertEqual(
+            manifest["routing"]["compatibility"]["mcp_read_facade"],
+            read_facade_path,
+        )
+        self.assertEqual(
+            manifest["routing"]["compatibility"]["mcp_trade_facade"],
+            trade_facade_path,
+        )
+        self.assertEqual(
+            manifest["routing"]["compatibility"]["mcp_partner_facade"],
+            partner_facade_path,
+        )
+        self.assertEqual(
+            manifest["routing"]["compatibility"]["mcp_auto_trade_authorizer"],
+            auto_authorizer_path,
+        )
+        for path in (
+            gateway_path,
+            read_facade_path,
+            trade_facade_path,
+            partner_facade_path,
+            auto_authorizer_path,
+            "scripts/weex_profile_store.py",
+            "scripts/weex_agent_state.py",
+            "scripts/weex_runtime_setup.py",
+            "scripts/weex_doctor.py",
+        ):
+            self.assertIn(path, file_index["file_guide"])
+        self.assertIn("runtime_status", file_index["file_guide"][gateway_path]["surface"])
+        self.assertIn("probe_local_mcp_runtime", file_index["file_guide"][gateway_path]["surface"])
+        self.assertIn("prepare_mutation", file_index["file_guide"][gateway_path]["surface"])
+        self.assertIn("build_execution_grant", file_index["file_guide"][gateway_path]["surface"])
+        self.assertIn("recover_mutation", file_index["file_guide"][gateway_path]["surface"])
+        self.assertIn(
+            "references/mcp-boundary-contract-v2.json",
+            file_index["file_guide"][gateway_path]["depends_on"],
+        )
+        gateway_role = file_index["file_guide"][gateway_path]["role"]
+        self.assertIn("CredentialBinding", gateway_role)
+        self.assertIn("transport metadata", gateway_role)
+        self.assertNotIn("credential refs", gateway_role)
+        self.assertNotIn("approval-key binding", gateway_role)
+        profile_surface = file_index["file_guide"]["scripts/weex_profile_store.py"][
+            "surface"
+        ]
+        for required in (
+            "get_or_create_local_mcp_binding_key",
+            "rotate_local_mcp_binding_key",
+            "local_mcp_binding_key_status",
+        ):
+            self.assertIn(required, profile_surface)
+        self.assertIn(
+            "project_mcp_status",
+            file_index["file_guide"]["scripts/weex_agent_state.py"]["surface"],
+        )
+        self.assertIn("mcp", file_index["file_guide"]["scripts/weex_doctor.py"]["surface"])
+        for command in ("confirm-mutation", "reconcile-intent"):
+            self.assertIn(command, manifest["routing"]["domains"]["trade_guard"]["commands"])
+            self.assertIn(command, file_index["file_guide"]["scripts/weex_trade_guard.py"]["surface"])
+            self.assertIn(command, skill_text)
+        self.assertIn(
+            "FileManualIntentStore",
+            file_index["file_guide"][
+                "scripts/weex_order_intent_state.py"
+            ]["surface"],
+        )
+        self.assertIn(
+            "McpTradeFacade.preview/describe/confirm/confirm_intent/reconcile_intent",
+            file_index["file_guide"][
+                "scripts/weex_mcp_trade_compat.py"
+            ]["surface"],
+        )
+
+        dependency_text = REQUIREMENTS.read_text(encoding="utf-8") + REQUIREMENTS_LOCK.read_text(encoding="utf-8")
+        self.assertNotIn("weex-mcp", dependency_text.lower())
+        self.assertNotIn("/Users/", dependency_text)
+        self.assertNotIn("artifacts/", dependency_text)
+
     def test_skill_frontmatter_is_portable_and_monitor_description_is_trigger_only(self) -> None:
         analysis_skill = REPO_ROOT / "skills" / "weex-analysis-skill" / "SKILL.md"
         monitor_skill = REPO_ROOT / "skills" / "weex-monitor-skill" / "SKILL.md"

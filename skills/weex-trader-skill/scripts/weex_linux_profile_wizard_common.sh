@@ -5,6 +5,11 @@ print_error() {
   printf '%s%s\n' "$MSG_ERROR_PREFIX" "$1" >&2
 }
 
+abort_input() {
+  print_error "$MSG_INPUT_ENDED"
+  exit 1
+}
+
 trim() {
   local value="$1"
   value="${value#"${value%%[![:space:]]*}"}"
@@ -16,7 +21,7 @@ prompt_required() {
   local prompt_text="$1"
   local value=""
   while true; do
-    read -r -p "$prompt_text" value
+    read -r -p "$prompt_text" value || abort_input
     value="$(trim "$value")"
     if [[ -n "$value" ]]; then
       printf '%s' "$value"
@@ -29,7 +34,7 @@ prompt_required() {
 prompt_optional() {
   local prompt_text="$1"
   local value=""
-  read -r -p "$prompt_text" value
+  read -r -p "$prompt_text" value || abort_input
   value="$(trim "$value")"
   printf '%s' "$value"
 }
@@ -39,7 +44,7 @@ prompt_yes_no() {
   local default_answer="$2"
   local value=""
   while true; do
-    read -r -p "$prompt_text" value
+    read -r -p "$prompt_text" value || abort_input
     value="$(trim "$value")"
     if [[ -z "$value" ]]; then
       value="$default_answer"

@@ -103,6 +103,7 @@ ensure_symlink() {
   local source_path="$1"
   local destination_path="$2"
   local temporary_path="${destination_path}.tmp.$$"
+  local index link_index=""
 
   [[ -e "${source_path}" ]] || fail "symlink source does not exist: ${source_path}"
   mkdir -p "$(dirname "${destination_path}")"
@@ -110,33 +111,47 @@ ensure_symlink() {
   if [[ -e "${destination_path}" || -L "${destination_path}" ]] && [[ ! -L "${destination_path}" ]]; then
     fail "destination exists and is not a symbolic link: ${destination_path}"
   fi
-  rm -f "${temporary_path}"
+  for index in "${!LINK_PATHS[@]}"; do
+    if [[ "${LINK_PATHS[${index}]}" == "${destination_path}" ]]; then
+      link_index="${index}"
+      break
+    fi
+  done
+  [[ -n "${link_index}" ]] || fail "link state was not recorded: ${destination_path}"
+  [[ ! -e "${temporary_path}" && ! -L "${temporary_path}" ]] \
+    || fail "link staging path already exists: ${temporary_path}"
   ln -s "${source_path}" "${temporary_path}"
+  TMP_LINK_COPY="${temporary_path}"
   # BSD/GNU `mv` may treat a symlink-to-directory destination as a directory
   # and move the temporary link inside it. Remove only the existing symlink so
   # the destination cannot silently keep pointing at the previous checkout.
   if [[ -L "${destination_path}" ]]; then
     rm -f "${destination_path}"
+    LINK_TOUCHED[${link_index}]=1
   fi
   mv -f "${temporary_path}" "${destination_path}"
+  LINK_TOUCHED[${link_index}]=1
+  TMP_LINK_COPY=""
 }
 
 declare -a LINK_PATHS=()
 declare -a LINK_OLD_TARGETS=()
 declare -a LINK_OLD_PRESENT=()
+declare -a LINK_TOUCHED=()
 
 record_link_state() {
   local path="$1"
-  LINK_PATHS+=("${path}")
+  local target="" present=0
   if [[ -L "${path}" ]]; then
-    LINK_OLD_TARGETS+=("$(readlink "${path}")")
-    LINK_OLD_PRESENT+=(1)
+    target="$(readlink "${path}")"
+    present=1
   elif [[ -e "${path}" ]]; then
     fail "destination exists and is not a symbolic link: ${path}"
-  else
-    LINK_OLD_TARGETS+=("")
-    LINK_OLD_PRESENT+=(0)
   fi
+  LINK_PATHS+=("${path}")
+  LINK_OLD_TARGETS+=("${target}")
+  LINK_OLD_PRESENT+=("${present}")
+  LINK_TOUCHED+=(0)
 }
 
 record_all_link_states() {
@@ -151,9 +166,13 @@ record_all_link_states() {
 restore_links() {
   local index path
   for index in "${!LINK_PATHS[@]}"; do
+    [[ "${LINK_TOUCHED[${index}]}" == 1 ]] || continue
     path="${LINK_PATHS[${index}]}"
     if [[ -L "${path}" ]]; then
-      rm -f "${path}"
+      rm -f "${path}" || continue
+    elif [[ -e "${path}" ]]; then
+      printf 'Warning: could not restore link at occupied path: %s\n' "${path}" >&2
+      continue
     fi
     if [[ "${LINK_OLD_PRESENT[${index}]}" == 1 ]]; then
       mkdir -p "$(dirname "${path}")"
@@ -164,11 +183,15 @@ restore_links() {
 
 TMP_CHECKOUT=""
 TMP_UPDATER_COPY=""
+TMP_LINK_COPY=""
 OLD_REPO_BACKUP=""
 OLD_UPDATER_BACKUP=""
+REPO_INSTALLED=0
+UPDATER_INSTALLED=0
 UPDATE_SUCCEEDED=0
 
 update_repository() {
+  local backup
   TMP_CHECKOUT="$(mktemp -d "$(dirname "${REPO_DIR}")/.weex-openclaw-update.XXXXXX")"
   git clone --quiet --no-tags --single-branch --branch "${BRANCH}" "${REPO_URL}" "${TMP_CHECKOUT}"
   validate_checkout "${TMP_CHECKOUT}"
@@ -176,11 +199,13 @@ update_repository() {
   if [[ -e "${REPO_DIR}" || -L "${REPO_DIR}" ]]; then
     [[ ! -L "${REPO_DIR}" && -d "${REPO_DIR}/.git" ]] \
       || fail "repository path is not a Git checkout: ${REPO_DIR}"
-    OLD_REPO_BACKUP="${REPO_DIR}.previous.$$"
-    [[ ! -e "${OLD_REPO_BACKUP}" ]] || fail "repository backup path already exists: ${OLD_REPO_BACKUP}"
-    mv "${REPO_DIR}" "${OLD_REPO_BACKUP}"
+    backup="${REPO_DIR}.previous.$$"
+    [[ ! -e "${backup}" && ! -L "${backup}" ]] || fail "repository backup path already exists: ${backup}"
+    mv "${REPO_DIR}" "${backup}"
+    OLD_REPO_BACKUP="${backup}"
   fi
   mv "${TMP_CHECKOUT}" "${REPO_DIR}"
+  REPO_INSTALLED=1
   TMP_CHECKOUT=""
 }
 
@@ -203,23 +228,24 @@ install_stable_updater() {
   # Keep the bootstrap that is already executing as the updater trust root;
   # never replace it with code from the newly fetched skill checkout.
   local updater_source="${BASH_SOURCE[0]}"
+  local backup
   [[ -f "${updater_source}" ]] \
     || fail "trusted updater source is unavailable"
-  TMP_UPDATER_COPY="${STABLE_UPDATER}.tmp.$$"
-  rm -f "${TMP_UPDATER_COPY}"
+  TMP_UPDATER_COPY="$(mktemp "${STABLE_UPDATER}.tmp.XXXXXX")"
   # Copy before moving an existing stable updater. When this script is invoked
   # through that updater, BASH_SOURCE[0] points at the file being replaced.
   cp "${updater_source}" "${TMP_UPDATER_COPY}"
   chmod 0755 "${TMP_UPDATER_COPY}"
   mkdir -p "$(dirname "${STABLE_UPDATER}")"
   if [[ -e "${STABLE_UPDATER}" || -L "${STABLE_UPDATER}" ]]; then
-    OLD_UPDATER_BACKUP="${STABLE_UPDATER}.previous.$$"
-    [[ ! -e "${OLD_UPDATER_BACKUP}" ]] || fail "updater backup path already exists: ${OLD_UPDATER_BACKUP}"
-    mv "${STABLE_UPDATER}" "${OLD_UPDATER_BACKUP}"
-  else
-    OLD_UPDATER_BACKUP="${STABLE_UPDATER}.absent.$$"
+    [[ -f "${STABLE_UPDATER}" || -L "${STABLE_UPDATER}" ]] || fail "updater path is not a file: ${STABLE_UPDATER}"
+    backup="${STABLE_UPDATER}.previous.$$"
+    [[ ! -e "${backup}" && ! -L "${backup}" ]] || fail "updater backup path already exists: ${backup}"
+    mv "${STABLE_UPDATER}" "${backup}"
+    OLD_UPDATER_BACKUP="${backup}"
   fi
   mv -f "${TMP_UPDATER_COPY}" "${STABLE_UPDATER}"
+  UPDATER_INSTALLED=1
   TMP_UPDATER_COPY=""
   ensure_symlink "${STABLE_UPDATER}" "${BIN_LINK}"
 }
@@ -228,24 +254,31 @@ rollback() {
   local exit_code="$1"
   (( UPDATE_SUCCEEDED == 1 )) && return
   set +e
-  restore_links
-  if [[ -n "${OLD_UPDATER_BACKUP}" && -e "${OLD_UPDATER_BACKUP}" ]]; then
-    rm -f "${STABLE_UPDATER}"
-    mv "${OLD_UPDATER_BACKUP}" "${STABLE_UPDATER}"
-  elif [[ -n "${OLD_UPDATER_BACKUP}" ]]; then
+  if (( UPDATER_INSTALLED == 1 )); then
     rm -f "${STABLE_UPDATER}"
   fi
-  if [[ -d "${REPO_DIR}" ]]; then
+  if [[ -n "${OLD_UPDATER_BACKUP}" ]]; then
+    if [[ -e "${STABLE_UPDATER}" || -L "${STABLE_UPDATER}" ]] || ! mv "${OLD_UPDATER_BACKUP}" "${STABLE_UPDATER}"; then
+      printf 'Warning: could not restore the previous updater; backup retained at %s\n' "${OLD_UPDATER_BACKUP}" >&2
+    fi
+  fi
+  if (( REPO_INSTALLED == 1 )); then
     rm -rf "${REPO_DIR}"
   fi
-  if [[ -n "${OLD_REPO_BACKUP}" && -d "${OLD_REPO_BACKUP}" ]]; then
-    mv "${OLD_REPO_BACKUP}" "${REPO_DIR}"
+  if [[ -n "${OLD_REPO_BACKUP}" ]]; then
+    if [[ -e "${REPO_DIR}" || -L "${REPO_DIR}" ]] || ! mv "${OLD_REPO_BACKUP}" "${REPO_DIR}"; then
+      printf 'Warning: could not restore the previous checkout; backup retained at %s\n' "${OLD_REPO_BACKUP}" >&2
+    fi
   fi
+  restore_links
   if [[ -n "${TMP_CHECKOUT}" && -d "${TMP_CHECKOUT}" ]]; then
     rm -rf "${TMP_CHECKOUT}"
   fi
   if [[ -n "${TMP_UPDATER_COPY}" && -e "${TMP_UPDATER_COPY}" ]]; then
     rm -f "${TMP_UPDATER_COPY}"
+  fi
+  if [[ -n "${TMP_LINK_COPY}" && -L "${TMP_LINK_COPY}" ]]; then
+    rm -f "${TMP_LINK_COPY}"
   fi
   exit "${exit_code}"
 }
@@ -276,10 +309,14 @@ main() {
   validate_openclaw
   install_stable_updater
 
-  rm -rf "${OLD_REPO_BACKUP}"
-  [[ "${OLD_UPDATER_BACKUP}" == *.absent.$$ ]] || rm -f "${OLD_UPDATER_BACKUP}"
-  UPDATE_SUCCEEDED=1
   print_version
+  UPDATE_SUCCEEDED=1
+  if [[ -n "${OLD_REPO_BACKUP}" ]] && ! rm -rf "${OLD_REPO_BACKUP}"; then
+    printf 'Warning: could not remove the old checkout backup: %s\n' "${OLD_REPO_BACKUP}" >&2
+  fi
+  if [[ -n "${OLD_UPDATER_BACKUP}" ]] && ! rm -f "${OLD_UPDATER_BACKUP}"; then
+    printf 'Warning: could not remove the old updater backup: %s\n' "${OLD_UPDATER_BACKUP}" >&2
+  fi
 }
 
 main "$@"

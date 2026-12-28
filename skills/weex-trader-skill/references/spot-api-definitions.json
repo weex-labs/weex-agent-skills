@@ -518,9 +518,14 @@
           "description": "Explorer URL for the contract."
         },
         {
-          "name": "networkList[].depositDesc / withdrawDesc",
+          "name": "networkList[].depositDesc",
           "type": "String",
-          "description": "Optional status messages when deposits/withdrawals are disabled."
+          "description": "Optional status message when deposits are disabled."
+        },
+        {
+          "name": "networkList[].withdrawDesc",
+          "type": "String",
+          "description": "Optional status message when withdrawals are disabled."
         }
       ],
       "rate_limits": [],
@@ -1492,11 +1497,12 @@
       "category": "order",
       "method": "GET",
       "path": "/api/v3/allOrders",
-      "doc_url": "https://www.weex.com/api-doc/spot/orderApi/HistoryOrders",
+      "doc_url": "https://www.weex.com/api-doc/products/spot/orderApi/HistoryOrders",
       "requires_auth": true,
       "request_transport": "query",
       "query_fields": [
         "symbol",
+        "orderId",
         "startTime",
         "endTime",
         "limit",
@@ -1507,8 +1513,14 @@
         {
           "name": "symbol",
           "type": "String",
-          "required": "Yes",
-          "description": "Trading pair to query."
+          "required": "No",
+          "description": "Trading pair; omit to query all spot pairs for the current API key account."
+        },
+        {
+          "name": "orderId",
+          "type": "Long",
+          "required": "No",
+          "description": "Filter by order ID."
         },
         {
           "name": "startTime",
@@ -1520,19 +1532,19 @@
           "name": "endTime",
           "type": "Long",
           "required": "No",
-          "description": "End time in milliseconds. Must be greater than or equal to startTime ."
+          "description": "End time (ms). Must be at or after startTime; the interval may not exceed 90 days."
         },
         {
           "name": "limit",
           "type": "Integer",
           "required": "No",
-          "description": "Number of records per page (default 100, maximum 1000)."
+          "description": "Number of records per request (default 100, maximum 200)."
         },
         {
           "name": "page",
           "type": "Integer",
           "required": "No",
-          "description": "Page index starting from 1 (default 1)."
+          "description": "Legacy pagination starting from 1; not listed in the current official contract."
         }
       ],
       "response_container": "array",
@@ -1828,7 +1840,7 @@
       "category": "order",
       "method": "GET",
       "path": "/api/v3/myTrades",
-      "doc_url": "https://www.weex.com/api-doc/spot/orderApi/TransactionDetails",
+      "doc_url": "https://www.weex.com/api-doc/products/spot/orderApi/TransactionDetails",
       "requires_auth": true,
       "request_transport": "query",
       "query_fields": [
@@ -1843,8 +1855,8 @@
         {
           "name": "symbol",
           "type": "String",
-          "required": "Yes",
-          "description": "Trading pair."
+          "required": "No",
+          "description": "Trading pair; omit to query all spot pairs for the current API key account."
         },
         {
           "name": "orderId",
@@ -1862,13 +1874,13 @@
           "name": "endTime",
           "type": "Long",
           "required": "No",
-          "description": "End time (ms). Must be ≥ startTime ."
+          "description": "End time (ms). Must be at or after startTime; the interval may not exceed 90 days."
         },
         {
           "name": "limit",
           "type": "Integer",
           "required": "No",
-          "description": "Page size (default 100)."
+          "description": "Number of records per request (default 100, maximum 200)."
         }
       ],
       "response_container": "array",

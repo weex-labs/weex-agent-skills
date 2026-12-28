@@ -3,7 +3,7 @@
   "identity": {
     "name": "weex-trader-skill",
     "source_of_truth": "SKILL.md",
-    "purpose": "WEEX contract and spot REST automation plus normalized analysis payloads and secure saved-profile management."
+    "purpose": "MCP-backed WEEX contract and spot automation plus normalized analysis payloads and secure saved-profile management."
   },
   "path_policy": {
     "skill_root": ".",
@@ -25,7 +25,14 @@
       "profile_manager": "references/profile-manager.md",
       "profile_onboarding": "references/profile-onboarding.md",
       "linux_vault": "references/linux-vault.md",
-      "troubleshooting": "references/troubleshooting.md"
+      "troubleshooting": "references/troubleshooting.md",
+      "mcp_boundary_contract": "references/mcp-boundary-contract-v2.json",
+      "mcp_boundary_contract_v1": "references/mcp-boundary-contract-v1.json",
+      "manual_mutation_intent_contract": "references/manual-mutation-intent-v2.json",
+      "mcp_boundary_validator": "scripts/validate_mcp_boundary_contract.py",
+      "mcp_boundary_pair_validator": "scripts/verify_mcp_boundary_pair.py",
+      "mcp_contract_matrix": "scripts/verify_mcp_contract_matrix.py",
+      "mcp_stg_offline_harness": "scripts/weex_mcp_stg_contract_harness.py"
     }
   },
   "routing": {
@@ -66,7 +73,9 @@
           "list-endpoints",
           "call",
           "ticker",
-          "place-order"
+          "place-order",
+          "funding-balances",
+          "preview-wallet-transfer"
         ],
         "needs_profile_for_private": true
       },
@@ -78,10 +87,11 @@
         ],
         "commands": [
           "list-endpoints",
+          "preflight",
           "execute"
         ],
         "needs_profile_for_private": true,
-        "operation_class": "read_only_query",
+        "capability_mode": "read_only_query",
         "origin_policy": {
           "production_default": "https://api-spot.weex.com",
           "saved_profile_test_pattern": "https://*.weex.tech",
@@ -107,6 +117,15 @@
           "scripts/weex_risk_review_core.py",
           "scripts/weex_order_intent_state.py",
           "references/trade-data-schema.md"
+        ],
+        "commands": [
+          "preview-order",
+          "confirm-order",
+          "preview-tp-sl",
+          "confirm-tp-sl",
+          "confirm-mutation",
+          "reconcile-intent",
+          "account-scan"
         ]
       },
       "automated_strategy_authorization": {
@@ -140,10 +159,12 @@
           "reconcile-auto-order",
           "event-list",
           "snapshot-state",
-          "restore-state"
+          "restore-state",
+          "migration-status",
+          "migrate-state"
         ],
         "trading_mode": "real trading only",
-        "profile_policy": "saved profiles only",
+        "profile_policy": "saved profiles for strategy commands; no profile for migration-status or migrate-state",
         "state_owner": "scripts/weex_auto_trade_state.py behind the stable facade and guard"
       },
       "profile_management": {
@@ -198,6 +219,15 @@
         "scripts/weex_spot_api.py",
         "scripts/weex_profile_store.py"
       ],
+      "check funding balance": [
+        "scripts/weex_spot_api.py",
+        "scripts/weex_profile_store.py"
+      ],
+      "preview or confirm a same-UID Wallet transfer": [
+        "scripts/weex_spot_api.py",
+        "scripts/weex_trade_guard.py",
+        "references/script-operations.md"
+      ],
       "execute an allowlisted Partner query": [
         "scripts/weex_partner_api.py",
         "references/partner-api-definitions.json",
@@ -232,6 +262,11 @@
         "scripts/weex_order_intent_state.py",
         "references/contract-api-definitions.json"
       ],
+      "reconcile a manual mutation intent": [
+        "scripts/weex_trade_guard.py",
+        "scripts/weex_order_intent_state.py",
+        "scripts/weex_mcp_trade_compat.py"
+      ],
       "register or authorize an automated strategy": [
         "scripts/weex_auto_trade.py",
         "scripts/weex_auto_trade_state.py",
@@ -247,6 +282,11 @@
       "inspect automated authorization events or reconcile an order": [
         "scripts/weex_auto_trade.py",
         "scripts/weex_auto_trade_state.py"
+      ],
+      "inspect or migrate automated authorization state": [
+        "scripts/weex_auto_trade.py",
+        "scripts/weex_auto_trade_state.py",
+        "references/script-operations.md"
       ],
       "snapshot or restore automated authorization state": [
         "scripts/weex_auto_trade.py",
@@ -287,6 +327,24 @@
         "references/contract-api-definitions.json",
         "references/spot-api-definitions.json"
       ]
+    },
+    "compatibility": {
+      "mcp_capability_mapping": "references/mcp-capability-mapping.json",
+      "mcp_boundary_contract": "references/mcp-boundary-contract-v2.json",
+      "mcp_boundary_contract_v1": "references/mcp-boundary-contract-v1.json",
+      "manual_mutation_intent_contract": "references/manual-mutation-intent-v2.json",
+      "mcp_compat_field_inventory": "references/mcp-compat-field-inventory-v1.json",
+      "mcp_compat_field_source_matrix": "references/mcp-compat-field-source-matrix-v1.json",
+      "mcp_boundary_contract_validator": "scripts/validate_mcp_boundary_contract.py",
+      "mcp_boundary_pair_validator": "scripts/verify_mcp_boundary_pair.py",
+      "mcp_contract_matrix": "scripts/verify_mcp_contract_matrix.py",
+      "mcp_stg_offline_harness": "scripts/weex_mcp_stg_contract_harness.py",
+      "local_mcp_gateway": "scripts/weex_mcp_gateway.py",
+      "mcp_read_facade": "scripts/weex_mcp_read_compat.py",
+      "mcp_trade_facade": "scripts/weex_mcp_trade_compat.py",
+      "mcp_partner_facade": "scripts/weex_mcp_partner_compat.py",
+      "mcp_auto_trade_authorizer": "scripts/weex_mcp_auto_trade.py",
+      "mcp_request_describer": "scripts/weex_mcp_gateway.py"
     }
   },
   "state": {
@@ -302,9 +360,8 @@
     ],
     "env_vars": {
       "WEEX_TRADER_SKILL_HOME": "Override the runtime state directory for profiles, vault data, and agent cache.",
-      "WEEX_API_TIMEOUT": "Override HTTP timeout in seconds; Partner REST defaults to 30 seconds.",
+      "WEEX_API_TIMEOUT": "Override MCP upstream timeout in seconds; Partner defaults to 30 seconds.",
       "WEEX_AUTO_TRADE_NOTIFICATION_MODE": "Set to disabled only for controlled tests or an operator-approved environment where automated-authorization OS notifications are intentionally suppressed.",
-      "WEEX_ORDER_INTENT_TTL_SECONDS": "Override the pending order confirmation TTL in seconds for trade guard flows.",
       "WEEX_GUI_FORCE_FOREGROUND": "Disable GUI auto-detach and keep the GUI entrypoint attached to the current shell, which can reintroduce a Terminal/cmd window."
     }
   },

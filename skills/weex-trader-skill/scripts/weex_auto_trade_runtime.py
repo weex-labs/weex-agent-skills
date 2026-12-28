@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation, localcontext
@@ -14,6 +15,7 @@ from weex_trade_data_aggregator import TradeDataAggregator
 
 
 RULE_VERSION = "weex_trade_risk_review.v1"
+SPOT_HISTORY_PAGE_SIZE = 200
 
 
 class OfficialRequestRejected(RuntimeError):
@@ -49,8 +51,9 @@ class OfficialReadRequestFailed(RuntimeError):
 class OfficialApiBoundary:
     """Build saved-profile clients and reject any endpoint/purpose mismatch."""
 
-    def __init__(self, *, profile_name: str) -> None:
+    def __init__(self, *, profile_name: str, reconciliation_binding: dict[str, str] | None = None) -> None:
         self.profile_name = profile_name
+        self._reconciliation_binding = reconciliation_binding
         self._clients: dict[tuple[str, bool], tuple[Any, Any]] = {}
 
     def _client(self, module: str, *, private: bool) -> tuple[Any, Any]:
@@ -83,6 +86,14 @@ class OfficialApiBoundary:
                 api_secret=None,
                 api_passphrase=None,
                 profile_name=profile.name if private else None,
+                mcp_read_settings_factory=lambda: api_module.resolve_local_mcp_read_settings(
+                    profile=profile,
+                    active_product="spot",
+                ),
+                mcp_trade_settings_factory=lambda: api_module.resolve_local_mcp_trade_settings(
+                    profile=profile,
+                    active_product="spot",
+                ),
             )
         elif module == "FUTURES":
             import weex_contract_api as api_module
@@ -110,6 +121,14 @@ class OfficialApiBoundary:
                 api_secret=None,
                 api_passphrase=None,
                 profile_name=profile.name if private else None,
+                mcp_read_settings_factory=lambda: api_module.resolve_local_mcp_read_settings(
+                    profile=profile,
+                    active_product="contract",
+                ),
+                mcp_trade_settings_factory=lambda: api_module.resolve_local_mcp_trade_settings(
+                    profile=profile,
+                    active_product="contract",
+                ),
             )
         else:
             raise ValueError("unsupported official product module")
@@ -125,10 +144,18 @@ class OfficialApiBoundary:
         body: dict[str, Any] | None = None,
         public: bool = False,
         mutating: bool = False,
+        delegation: Any | None = None,
     ) -> Any:
         if public and mutating:
             raise ValueError("mutating requests cannot use a public client")
-        api_module, client = self._client(module, private=not public)
+        try:
+            api_module, client = self._client(module, private=not public)
+        except (Exception, SystemExit) as exc:
+            if not mutating:
+                raise
+            from weex_mcp_auto_trade import AutoTradeDelegationError
+
+            raise AutoTradeDelegationError("prepare_not_sent", "The saved-profile mutation client could not be initialized.") from exc
         endpoint = api_module.ENDPOINTS.get(endpoint_key)
         if endpoint is None:
             raise ValueError("endpoint is not in the bundled official catalog")
@@ -141,22 +168,35 @@ class OfficialApiBoundary:
             raise ValueError("official endpoint purpose does not match the requested boundary")
         if module == "FUTURES":
             api_module.validate_endpoint_trading_mode(endpoint, "live")
-        prepared = client.prepare_request(endpoint, query=query or {}, body=body or {})
-        response = client.send(prepared)
+        if mutating:
+            if delegation is None:
+                raise ValueError("delegated authorization is required for automated writes")
+            settings_factory = client.mcp_trade_settings_factory
+            if not callable(settings_factory):
+                raise ValueError("saved profile trade settings are required for automated writes")
+            try:
+                settings = settings_factory()
+            except (Exception, SystemExit) as exc:
+                from weex_mcp_auto_trade import AutoTradeDelegationError
+
+                raise AutoTradeDelegationError("prepare_not_sent", "The saved-profile mutation settings could not be initialized.") from exc
+            return {
+                "_mcp_mutation": True,
+                "response": delegation.execute(
+                    settings=settings,
+                    endpoint=endpoint,
+                    query=query or {},
+                    body=body or {},
+                ),
+            }
+
+        response = client.read_endpoint(
+            endpoint=endpoint,
+            query=query or {},
+            body=body or {},
+            **({"reconciliation_binding": self._reconciliation_binding} if self._reconciliation_binding is not None else {}),
+        )
         if not response.get("ok"):
-            if mutating:
-                status = response.get("status")
-                error_payload = response.get("error")
-                error_code = _official_error_code(error_payload)
-                if _is_definitive_http_rejection(status, error_code):
-                    raise OfficialRequestRejected(
-                        status=status,
-                        error_code=error_code,
-                        error_message=_official_error_message(error_payload),
-                    )
-                raise OfficialRequestUncertain(
-                    "official WEEX write result is transport or upstream uncertain"
-                )
             error_payload = response.get("error")
             raise OfficialReadRequestFailed(
                 error_code=_official_error_code(error_payload),
@@ -167,6 +207,8 @@ class OfficialApiBoundary:
 
 class OfficialAutoTradeRuntime:
     """Provide the guard with official risk, valuation, and submission collaborators."""
+
+    _atomic_mcp_submission = True
 
     def __init__(
         self,
@@ -237,10 +279,12 @@ class OfficialAutoTradeRuntime:
         )
         symbol_facts = _find_symbol(product, symbol)
         symbol_facts["makerFeeRate"] = _maximum_decimal_text(
-            symbol_facts.get("makerFeeRate")
+            symbol_facts.get("makerFeeRate"),
+            symbol_facts.get("apiMakerFeeRate"),
         )
         symbol_facts["takerFeeRate"] = _maximum_decimal_text(
-            symbol_facts.get("takerFeeRate")
+            symbol_facts.get("takerFeeRate"),
+            symbol_facts.get("apiTakerFeeRate"),
         )
         facts: dict[str, Any] = {
             "timestamp_ms": _now_ms(),
@@ -285,14 +329,28 @@ class OfficialAutoTradeRuntime:
             )
         )
         symbol_facts.update(symbol_config)
-        symbol_facts["makerFeeRate"] = _maximum_decimal_text(
-            symbol_facts.get("makerFeeRate"),
-            commission.get("makerCommissionRate"),
-        )
-        symbol_facts["takerFeeRate"] = _maximum_decimal_text(
-            symbol_facts.get("takerFeeRate"),
-            commission.get("takerCommissionRate"),
-        )
+        # The signed commission endpoint is bound to the saved account and the requested symbol.
+        api_maker_rate = _decimal(commission.get("apiMakerCommissionRate"))
+        api_taker_rate = _decimal(commission.get("apiTakerCommissionRate"))
+        if (
+            api_maker_rate is not None and 0 <= api_maker_rate <= 1
+            and api_taker_rate is not None and 0 <= api_taker_rate <= 1
+        ):
+            symbol_facts["makerFeeRate"] = _decimal_text(api_maker_rate)
+            symbol_facts["takerFeeRate"] = _decimal_text(api_taker_rate)
+        else:
+            symbol_facts["makerFeeRate"] = _maximum_decimal_text(
+                symbol_facts.get("makerFeeRate"),
+                symbol_facts.get("apiMakerFeeRate"),
+                commission.get("makerCommissionRate"),
+                commission.get("apiMakerCommissionRate"),
+            )
+            symbol_facts["takerFeeRate"] = _maximum_decimal_text(
+                symbol_facts.get("takerFeeRate"),
+                symbol_facts.get("apiTakerFeeRate"),
+                commission.get("takerCommissionRate"),
+                commission.get("apiTakerCommissionRate"),
+            )
         facts: dict[str, Any] = {
             "timestamp_ms": _now_ms(),
             "symbol": symbol_facts,
@@ -376,66 +434,47 @@ class OfficialAutoTradeRuntime:
         self,
         operation_key: str,
         prepared_legs: list[dict[str, Any]],
+        delegation: Any,
     ) -> list[dict[str, Any]]:
-        if not prepared_legs:
-            raise ValueError("prepared legs are required")
-        module = _operation_module(operation_key)
-        orders = [_required_mapping(item.get("order"), "order") for item in prepared_legs]
-        if operation_key == "spot.order.bulk_order":
-            symbol = _required_text(orders[0].get("symbol"), "symbol").upper()
-            body = {
-                "symbol": symbol,
-                "orderList": [
-                    {key: value for key, value in order.items() if key != "symbol"}
-                    for order in orders
-                ],
-            }
-        elif operation_key == "transaction.place_orders_batch":
-            body = {"batchOrders": orders}
-        else:
-            if len(orders) != 1:
-                raise ValueError("single official operation received multiple legs")
-            body = orders[0]
-        try:
-            payload = self.api.call(
-                module=module,
-                endpoint_key=operation_key,
-                query={},
-                body=body,
-                mutating=True,
-            )
-        except OfficialRequestRejected as exc:
-            results = []
-            for item in prepared_legs:
-                result = {
-                    "leg_id": item["leg_id"],
-                    "client_order_id": item["client_order_id"],
-                    "status": "RELEASED",
-                    "success": False,
-                    "errorCode": exc.error_code,
-                }
-                if exc.error_message is not None:
-                    result["errorMessage"] = exc.error_message
-                results.append(result)
-            return results
-        return _normalize_submission_results(
-            operation_key=operation_key,
-            payload=payload,
-            prepared_legs=prepared_legs,
+        module, body = _submission_request(operation_key, prepared_legs)
+        mutation = self.api.call(
+            module=module,
+            endpoint_key=operation_key,
+            query={},
+            body=body,
+            mutating=True,
+            delegation=delegation,
         )
-
+        if not isinstance(mutation, dict) or mutation.get("_mcp_mutation") is not True:
+            raise OfficialRequestUncertain("MCP mutation result envelope is invalid")
+        response = mutation.get("response")
+        if response is None and isinstance(delegation.group, dict) and delegation.group.get("replayed") is True:
+            return []
+        if not isinstance(response, dict):
+            raise OfficialRequestUncertain("MCP mutation response is invalid")
+        return _normalize_mcp_submission_results(
+            operation_key=operation_key,
+            response=response,
+            prepared_legs=prepared_legs,
+            proven_rejection_code=getattr(delegation, "proven_rejection_code", None),
+        )
 
 def query_official_order_facts(
     *,
     order: dict[str, Any],
     profile_name: str,
     api: Any | None = None,
+    reconciliation_binding: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Query only official order/trade endpoints and return normalized facts."""
     module = _required_module(order.get("module"))
     symbol = _required_text(order.get("symbol"), "symbol").upper()
     order_id = _required_text(order.get("weex_order_id"), "weex_order_id")
-    boundary = api or OfficialApiBoundary(profile_name=profile_name)
+    if api is None and reconciliation_binding is None:
+        raise OfficialReadRequestFailed(error_code="reconciliation_binding_mismatch")
+    boundary = api if api is not None else OfficialApiBoundary(
+        profile_name=profile_name, reconciliation_binding=reconciliation_binding,
+    )
     leg_type = str(order.get("leg_type") or "PRIMARY").upper()
     if module == "FUTURES" and leg_type in {
         "CONDITIONAL",
@@ -479,6 +518,7 @@ def query_official_order_facts(
         symbol=symbol,
         order_id=order_id,
         source="WEEX_FUTURES_ORDER_AND_TRADES",
+        client_order_id=_optional_text(order.get("client_order_id")),
     )
 
 
@@ -487,6 +527,7 @@ def query_official_usage_resolution(
     order: dict[str, Any],
     profile_name: str,
     api: Any | None = None,
+    reconciliation_binding: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Resolve an uncertain submission using a bound, read-only WEEX order lookup.
 
@@ -499,7 +540,11 @@ def query_official_usage_resolution(
     symbol = _required_text(order.get("symbol"), "symbol").upper()
     local_order_id = _optional_text(order.get("weex_order_id"))
     client_order_id = _required_text(order.get("client_order_id"), "client_order_id")
-    boundary = api or OfficialApiBoundary(profile_name=profile_name)
+    if api is None and reconciliation_binding is None:
+        raise OfficialReadRequestFailed(error_code="reconciliation_binding_mismatch")
+    boundary = api if api is not None else OfficialApiBoundary(
+        profile_name=profile_name, reconciliation_binding=reconciliation_binding,
+    )
     leg_type = str(order.get("leg_type") or "PRIMARY").upper()
 
     detail: dict[str, Any] | None = None
@@ -650,7 +695,7 @@ def _query_spot_resolution_history(
     client_order_id: str,
 ) -> dict[str, Any] | None:
     page = 1
-    limit = 1000
+    limit = SPOT_HISTORY_PAGE_SIZE
     seen_order_ids: set[str] = set()
     matches: list[dict[str, Any]] = []
     while True:
@@ -720,6 +765,7 @@ def _query_spot_order_facts(
             symbol=symbol,
             order_id=order_id,
             source="WEEX_SPOT_ORDER_AND_TRADES",
+            client_order_id=client_order_id,
         )
     except OfficialReadRequestFailed as exc:
         if exc.error_code != "-2200":
@@ -728,7 +774,7 @@ def _query_spot_order_facts(
         boundary=boundary,
         symbol=symbol,
         order_id=order_id,
-        client_order_id=client_order_id,
+        client_order_id=_required_text(client_order_id, "client_order_id"),
     )
     return _query_order_and_trade_facts(
         boundary=boundary,
@@ -737,6 +783,7 @@ def _query_spot_order_facts(
         order_id=order_id,
         detail=detail,
         source="WEEX_SPOT_HISTORY_ORDER_AND_TRADES",
+        client_order_id=client_order_id,
     )
 
 
@@ -745,10 +792,10 @@ def _query_spot_history_order(
     boundary: Any,
     symbol: str,
     order_id: str,
-    client_order_id: str | None,
+    client_order_id: str,
 ) -> dict[str, Any]:
     page = 1
-    limit = 1000
+    limit = SPOT_HISTORY_PAGE_SIZE
     seen_order_ids: set[str] = set()
     while True:
         rows = _extract_rows(
@@ -764,13 +811,11 @@ def _query_spot_history_order(
             item
             for item in rows
             if str(_pick(item, "orderId", "order_id") or "") == order_id
-            and (
-                client_order_id is None
-                or str(_pick(item, "clientOrderId", "client_order_id") or "")
-                == client_order_id
-            )
+            and str(_pick(item, "clientOrderId", "client_order_id") or "") == client_order_id
         ]
         if len(matches) == 1:
+            if str(_pick(matches[0], "symbol") or "").upper() != symbol:
+                raise ValueError("official order query returned a different symbol")
             return dict(matches[0])
         if len(matches) > 1:
             break
@@ -794,6 +839,7 @@ def _query_active_order_facts(
     symbol: str,
     order_id: str,
     source: str,
+    client_order_id: str | None = None,
 ) -> dict[str, Any]:
     if module == "SPOT":
         detail_key = "spot.order.order_details"
@@ -817,6 +863,7 @@ def _query_active_order_facts(
         order_id=order_id,
         detail=detail,
         source=source,
+        client_order_id=client_order_id,
     )
 
 
@@ -828,6 +875,7 @@ def _query_order_and_trade_facts(
     order_id: str,
     detail: dict[str, Any],
     source: str,
+    client_order_id: str | None,
 ) -> dict[str, Any]:
     trades_key = (
         "spot.order.transaction_details"
@@ -835,16 +883,12 @@ def _query_order_and_trade_facts(
         else "transaction.get_trade_details"
     )
     trades_query = {"symbol": symbol, "orderId": order_id, "limit": 100}
-    trades = _extract_rows(
-        boundary.call(
-            module=module,
-            endpoint_key=trades_key,
-            query=trades_query,
-        ),
-        "items",
-        "trades",
-        "fills",
+    trade_payload = boundary.call(
+        module=module,
+        endpoint_key=trades_key,
+        query=trades_query,
     )
+    trades = _extract_rows(trade_payload, "items", "trades", "fills")
     matched_trades = [
         item
         for item in trades
@@ -883,7 +927,7 @@ def _query_order_and_trade_facts(
             fee_asset,
         )
     )
-    return {
+    facts = {
         "reconciliation_status": "COMPLETE" if complete else "PARTIAL",
         "exchange_status": exchange_status,
         "executed_quantity": executed_quantity,
@@ -892,6 +936,16 @@ def _query_order_and_trade_facts(
         "fee_asset": fee_asset,
         "reconciliation_source": source,
     }
+    if (
+        exchange_status in {"CANCELED", "CANCELLED"}
+        and executed_quantity == executed_quote_amount == "0"
+        and isinstance(trade_payload, list) and not trade_payload
+        and client_order_id is not None
+        and _optional_text(_pick(detail, "clientOrderId", "client_order_id")) == client_order_id
+        and str(_pick(detail, "symbol") or "").upper() == symbol
+    ):
+        facts["verified_zero_fill_cancellation"] = True
+    return facts
 
 
 def _query_futures_plan_order(
@@ -934,62 +988,221 @@ def _query_futures_plan_order(
     return dict(matches[0])
 
 
-def _normalize_submission_results(
+def _normalize_mcp_submission_results(
     *,
     operation_key: str,
-    payload: Any,
+    response: dict[str, Any],
+    prepared_legs: list[dict[str, Any]],
+    proven_rejection_code: str | None = None,
+) -> list[dict[str, Any]]:
+    # The durable delegate has already bound this typed response to the exact
+    # group/grant. Only project the identities and evidence supplied by MCP.
+    held = _review_required_legs(prepared_legs)
+    expected_action = _operation_action(operation_key)
+    outcome = response.get("outcome")
+    if (
+        response.get("action") != expected_action
+        or not isinstance(outcome, dict)
+        or set(outcome) != {"class", "write_attempted", "grant_disposition"}
+    ):
+        return held
+    outcome_class = outcome["class"]
+    if not isinstance(outcome_class, str):
+        return held
+    rules = {
+        "not_sent": (False, "not_sent_terminal"),
+        "definitive_rejection": (True, "definitive_rejection"),
+        "accepted": (True, "accepted"),
+        "partial": (True, "review_required"),
+    }
+    if outcome_class not in rules:
+        # Invocation rejection leaves the durable grant unchanged. An unknown
+        # write or an incomplete projection cannot release any held leg.
+        return held
+    attempted, disposition = rules[outcome_class]
+    if (
+        outcome["write_attempted"] is not attempted
+        or outcome["grant_disposition"] != disposition
+        or response.get("ok") is not (outcome_class == "accepted")
+    ):
+        return held
+    clients = [leg["client_order_id"] for leg in held]
+    itemized = expected_action in {"place_batch_orders", "place_tp_sl"}
+    if (
+        not clients
+        or not all(isinstance(client_id, str) and client_id for client_id in clients)
+        or len(set(clients)) != len(clients)
+        or (expected_action != "place_batch_orders" and len(clients) != 1)
+    ):
+        return held
+
+    base_fields = {"ok", "action", "outcome"}
+    if outcome_class == "not_sent":
+        if (
+            set(response) != base_fields | {"error"}
+            or not _has_direct_error(response.get("error"), "stale_precondition")
+        ):
+            return held
+        return [{**leg, "status": "RELEASED", "error_code": "not_sent"} for leg in held]
+
+    if outcome_class == "definitive_rejection":
+        from weex_auto_trade_state import _PREWRITE_DENIAL_CODES
+
+        # The public rejection envelope is not proof. The delegate reads this
+        # code back only after the state has already released the exact cohort.
+        if not isinstance(proven_rejection_code, str) or proven_rejection_code not in _PREWRITE_DENIAL_CODES:
+            return held
+        result_fields = {"result"} if itemized else set()
+        if set(response) != base_fields | {"error"} | result_fields or not _has_direct_error(response.get("error"), "upstream_rejection"):
+            return held
+        return [{**leg, "status": "RELEASED", "error_code": proven_rejection_code} for leg in held]
+
+    if outcome_class == "accepted":
+        if set(response) - {"warning"} != base_fields | {"result"}:
+            return held
+    else:
+        if (
+            not itemized or not isinstance(response.get("reconciliation"), dict)
+            or set(response) != base_fields | {"error", "result", "reconciliation"}
+            or not _has_direct_error(response.get("error"), "partial_write")
+        ):
+            return held
+
+    result = response.get("result")
+    if not isinstance(result, dict) or (
+        result.get("status") != "accepted" if outcome_class == "accepted" else "status" in result
+    ):
+        return held
+    identity_field = (
+        "client_algo_id" if expected_action in {"place_conditional_order", "place_tp_sl"} else "client_order_id"
+    )
+    if expected_action != "place_batch_orders":
+        if result.get("request_identity") != {identity_field: clients[0]}:
+            return held
+        if expected_action == "place_order" and result.get("market") != _operation_module(operation_key).lower():
+            return held
+        if not isinstance(result.get("symbol"), str) or not result["symbol"]:
+            return held
+    if not itemized:
+        _project_accepted_leg(held[0], result.get("upstream_order_id"))
+        return held
+
+    items = result.get("items")
+    counts = result.get("counts")
+    if not isinstance(items, list) or len(items) != len(clients) or not isinstance(counts, dict):
+        return held
+    observed = {"accepted": 0, "rejected": 0, "unknown": 0}
+    projected = [dict(leg) for leg in held]
+    indexes: set[int] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            return held
+        index = item.get("index")
+        if (
+            type(index) is not int
+            or not 0 <= index < len(clients)
+            or index in indexes
+        ):
+            return held
+        identity = item.get("request_identity")
+        expected_identity = {identity_field: clients[index]}
+        if operation_key == "spot.order.bulk_order" and isinstance(identity, dict) and "symbol" in identity:
+            reserved_order = prepared_legs[index].get("order")
+            reserved_symbol = reserved_order.get("symbol") if isinstance(reserved_order, dict) else None
+            if not isinstance(reserved_symbol, str) or not reserved_symbol.strip():
+                return held
+            expected_identity["symbol"] = reserved_symbol.strip().upper()
+        if identity != expected_identity:
+            return held
+        indexes.add(index)
+        item_status = item.get("status")
+        item_outcome = item.get("outcome")
+        if (
+            not isinstance(item_outcome, dict)
+            or set(item_outcome) != {"class", "write_attempted"}
+            or item_outcome["class"] != item_status
+            or item_outcome["write_attempted"] is not True
+        ):
+            return held
+        if item_status == "accepted" and "error" not in item:
+            observed["accepted"] += 1
+            order_id = item.get("upstream_order_id")
+            if expected_action == "place_tp_sl" and "upstream_order_id" in result:
+                if order_id is not None and order_id != result["upstream_order_id"]:
+                    return held
+                order_id = result["upstream_order_id"]
+            _project_accepted_leg(projected[index], order_id)
+        elif (
+            item_status == "definitive_rejection"
+            and "upstream_order_id" not in item
+            and _has_direct_error(item.get("error"), "upstream_rejection")
+        ):
+            observed["rejected"] += 1
+            projected[index]["error_code"] = "upstream_rejection"
+            if expected_action == "place_batch_orders" and isinstance(compatibility := item.get("compatibility"), dict):
+                for field, target, limit in (
+                    ("upstream_error_code", "error_code", 128),
+                    ("upstream_error_message", "error_message", 512),
+                ):
+                    value = compatibility.get(field)
+                    if isinstance(value, str) and (sanitized := _sanitized_official_error_text(value, max_length=limit)):
+                        projected[index][target] = sanitized
+        elif (
+            expected_action == "place_batch_orders"
+            and outcome_class == "partial"
+            and item_status == "unknown"
+            and "upstream_order_id" not in item
+            and _has_direct_error(item.get("error"), "write_outcome_unknown")
+            and item.get("reconciliation") == {
+                "strategy": "manual_review", "reason": "partial_unknown_items",
+                "selector": expected_identity, "identity": expected_identity, "completeness": "unprovable",
+            }
+        ):
+            observed["unknown"] += 1
+        else:
+            return held
+    if observed["unknown"]:
+        actual_class = "partial" if observed["accepted"] or observed["rejected"] else "unknown"
+    elif observed["accepted"] and observed["rejected"]:
+        actual_class = "partial"
+    else:
+        actual_class = "accepted" if observed["accepted"] else "definitive_rejection"
+    if (
+        actual_class != outcome_class
+        or any(type(count) is not int for count in counts.values())
+        or counts != observed
+    ):
+        return held
+    return projected
+
+
+def _has_direct_error(value: Any, code: str) -> bool:
+    return (
+        isinstance(value, dict)
+        and value.get("code") == code
+        and value.get("retryable") is False
+        and isinstance(value.get("message"), str)
+        and bool(value["message"])
+        and isinstance(value.get("category"), str)
+    )
+
+
+def _project_accepted_leg(leg: dict[str, Any], order_id: Any) -> None:
+    if isinstance(order_id, str) and re.fullmatch(r"0|[1-9][0-9]*", order_id):
+        leg.update(status="ACCEPTED", weex_order_id=order_id)
+
+
+def _review_required_legs(
     prepared_legs: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    raw = payload
-    if isinstance(raw, dict) and "data" in raw and not any(
-        key in raw for key in ("orderId", "orderList", "success", "errorCode")
-    ):
-        raw = raw["data"]
-    if operation_key == "spot.order.bulk_order" and isinstance(raw, dict):
-        rows = raw.get("orderList")
-    elif isinstance(raw, list):
-        rows = raw
-    elif isinstance(raw, dict):
-        rows = [raw]
-    else:
-        rows = []
-    normalized: list[dict[str, Any]] = []
-    is_batch = operation_key in {
-        "spot.order.bulk_order",
-        "transaction.place_orders_batch",
-    }
-    for index, row in enumerate(rows or []):
-        if not isinstance(row, dict):
-            continue
-        result = dict(row)
-        client_id = _pick(result, "clientOrderId", "clientAlgoId")
-        if client_id not in (None, ""):
-            result["client_order_id"] = str(client_id)
-        if not is_batch and len(prepared_legs) == 1:
-            result["leg_id"] = prepared_legs[0]["leg_id"]
-        order_id = _pick(result, "orderId", "weex_order_id")
-        error_code = _pick(result, "errorCode", "error_code", "rejectionCode")
-        error_message = _pick(
-            result, "errorMessage", "error_message", "rejectionMessage", "message"
-        )
-        if error_code not in (None, ""):
-            result["error_code"] = _sanitized_official_error_text(
-                error_code, max_length=128
-            )
-        if error_message not in (None, ""):
-            result["error_message"] = _sanitized_official_error_text(
-                error_message, max_length=512
-            )
-        if order_id not in (None, "") and result.get("success") is not False:
-            result["status"] = "ACCEPTED"
-        elif result.get("success") is False and error_code not in (None, ""):
-            result["status"] = "RELEASED"
-        else:
-            result["status"] = "REVIEW_REQUIRED"
-        normalized.append(result)
-    if not normalized and len(prepared_legs) == 1:
-        return [{"leg_id": prepared_legs[0]["leg_id"], "status": "REVIEW_REQUIRED"}]
-    return normalized
+    return [
+        {
+            "leg_id": leg["leg_id"],
+            "client_order_id": leg.get("client_order_id"),
+            "status": "REVIEW_REQUIRED",
+        }
+        for leg in prepared_legs
+    ]
 
 
 def _find_symbol(payload: Any, symbol: str) -> dict[str, Any]:
@@ -1178,6 +1391,47 @@ def _operation_module(operation_key: str) -> str:
     raise ValueError("unsupported official operation")
 
 
+def _operation_action(operation_key: str) -> str:
+    actions = {
+        "spot.order.place_order": "place_order",
+        "spot.order.bulk_order": "place_batch_orders",
+        "transaction.place_order": "place_order",
+        "transaction.place_orders_batch": "place_batch_orders",
+        "transaction.place_pending_order": "place_conditional_order",
+        "transaction.place_tp_sl_order": "place_tp_sl",
+    }
+    try:
+        return actions[operation_key]
+    except KeyError:
+        raise ValueError("unsupported official operation") from None
+
+
+def _submission_request(
+    operation_key: str,
+    prepared_legs: list[dict[str, Any]],
+) -> tuple[str, dict[str, Any]]:
+    if not prepared_legs:
+        raise ValueError("prepared legs are required")
+    module = _operation_module(operation_key)
+    orders = [_required_mapping(item.get("order"), "order") for item in prepared_legs]
+    if operation_key == "spot.order.bulk_order":
+        symbol = _required_text(orders[0].get("symbol"), "symbol").upper()
+        body = {
+            "symbol": symbol,
+            "orderList": [
+                {key: value for key, value in order.items() if key != "symbol"}
+                for order in orders
+            ],
+        }
+    elif operation_key == "transaction.place_orders_batch":
+        body = {"batchOrders": orders}
+    else:
+        if len(orders) != 1:
+            raise ValueError("single official operation received multiple legs")
+        body = orders[0]
+    return module, body
+
+
 def _required_module(value: Any) -> str:
     module = str(value or "").upper()
     if module not in {"SPOT", "FUTURES"}:
@@ -1214,6 +1468,11 @@ def _pick(mapping: dict[str, Any], *keys: str) -> Any:
 def _official_error_code(payload: Any) -> str | None:
     if not isinstance(payload, dict):
         return None
+    details = payload.get("details")
+    if payload.get("code") == "upstream_error" and isinstance(details, dict):
+        upstream_code = details.get("upstream_code")
+        if isinstance(upstream_code, str) and upstream_code:
+            return upstream_code
     for key in ("code", "errorCode", "error_code"):
         value = payload.get(key)
         if value not in (None, "") and not isinstance(value, (dict, list, tuple, set)):
@@ -1234,12 +1493,6 @@ def _official_error_message(payload: Any) -> str | None:
 def _sanitized_official_error_text(value: Any, *, max_length: int) -> str:
     text = " ".join(str(value).split())
     return text[:max_length]
-
-
-def _is_definitive_http_rejection(status: Any, error_code: str | None) -> bool:
-    if isinstance(status, bool) or not isinstance(status, int) or error_code is None:
-        return False
-    return 400 <= status < 500 and status not in {408, 409, 425, 429}
 
 
 def _now_ms() -> int:

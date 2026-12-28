@@ -15,6 +15,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 MODULE_PATH = SCRIPTS / "weex_partner_cli.py"
+ACCOUNT_BINDING = "sha256:" + "a" * 64
+OTHER_ACCOUNT_BINDING = "sha256:" + "b" * 64
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
@@ -120,6 +122,30 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
         self.assertEqual(plan["time_range"]["source"], "user")
         self.assertEqual(plan["time_range"]["actual_start"], request["time_range"]["start"])
         self.assertEqual(plan["time_range"]["actual_end"], request["time_range"]["end"])
+        bad_request = {**request, "time_range": {"start": "2026-02-30", "end": "2026-07-10"}}
+        with self.assertRaises(partner.PartnerQueryError) as exc_info:
+            partner.plan_query(bad_request, now=datetime(2026, 7, 15, tzinfo=timezone.utc))
+        self.assertEqual(exc_info.exception.code, "invalid_time_range")
+
+    def test_fresh_commission_range_must_span_distinct_wire_milliseconds(self) -> None:
+        partner = self.require_partner()
+        now = datetime(2026, 9, 2, tzinfo=timezone.utc)
+        request = {
+            "operation": "get-commission",
+            "profile": "main",
+            "scope": {"mode": "uids", "uids": ["10001"]},
+            "time_range": {
+                "start": "2026-09-01T23:59:59.999100Z",
+                "end": "2026-09-01T23:59:59.999900Z",
+            },
+        }
+        with self.assertRaises(partner.PartnerQueryError) as exc_info:
+            partner.plan_query(request, now=now)
+        self.assertEqual(exc_info.exception.code, "invalid_time_range")
+
+        distinct = {**request, "time_range": {**request["time_range"], "end": "2026-09-02T00:00:00.000100Z"}}
+        query = partner.build_executor_requests(partner.plan_query(distinct, now=now))[0]["query"]
+        self.assertEqual(query["endTime"] - query["startTime"], 1)
 
     def test_explicit_year_commission_range_starts_with_latest_three_calendar_months(self) -> None:
         partner = self.require_partner()
@@ -197,6 +223,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
                 executor=lambda _request: {
                     "ok": True,
                     "environment": "partner_production",
+                    "account_binding": ACCOUNT_BINDING,
                     "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                     "data": {
                         "channelCommissionInfoItems": [],
@@ -231,6 +258,149 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             else:
                 self.assertEqual(earlier_actions, [])
                 self.assertFalse(result["continuation"]["can_continue"])
+
+    def test_segmented_commission_continuation_preserves_bound_ranges_and_page_totals(self) -> None:
+        partner = self.require_partner()
+        now = datetime(2026, 8, 31, tzinfo=timezone.utc)
+        base = {
+            "operation": "get-commission",
+            "profile": "main",
+            "scope": {"mode": "all", "all_confirmed": True},
+            "filters": {"product_type": "FUTURES", "coin": "USDT"},
+            "time_range": {"start": "2026-02-28", "end": "2026-08-31"},
+        }
+        latest_start = int(datetime(2026, 5, 31, tzinfo=timezone.utc).timestamp() * 1000)
+        queries = []
+        earlier_total = 24
+
+        def executor(request):
+            query = request["query"]
+            queries.append((int(query["startTime"]), int(query["endTime"])))
+            total = 28 if queries[-1][0] == latest_start else earlier_total
+            return {
+                "ok": True,
+                "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
+                "profile": {"resolved_profile_id": "profile-a", "name": "main"},
+                "data": {
+                    "channelCommissionInfoItems": [
+                        {"uid": str(10001 + index), "coin": "USDT", "commission": "1"}
+                        for index in range(total)
+                    ],
+                    "page": 1, "pages": 1, "pageSize": 100, "total": total,
+                },
+            }
+
+        def next_request(result, action_type, **overrides):
+            continuation = result["continuation"]
+            action = next(action for action in continuation["actions"] if action["type"] == action_type)
+            return {**base, **overrides, "continuation": continuation, **action["request_patch"]}
+
+        first = partner.execute_query(base, executor=executor, now=now)
+        self.assertEqual(len(first["records"]), 20)
+        tail = partner.execute_query(next_request(first, "display_more"), executor=executor, now=now)
+        self.assertEqual(len(tail["records"]), 8)
+        self.assertEqual(queries[-1], queries[0])
+
+        older_request = next_request(tail, "earlier_time_range")
+        with self.assertRaises(partner.PartnerQueryError) as mixed_action:
+            partner.execute_query({**older_request, "display_offset": 20}, executor=executor, now=now)
+        self.assertEqual(mixed_action.exception.code, "continuation_patch_mismatch")
+        self.assertEqual(len(queries), 2)
+
+        edited_continuation = copy.deepcopy(older_request["continuation"])
+        edited_action = edited_continuation["actions"][0]["request_patch"]
+        edited_action.update(page=2, records_seen=28)
+        with self.assertRaises(partner.PartnerQueryError) as edited_page:
+            partner.execute_query(
+                {**older_request, "continuation": edited_continuation, **edited_action},
+                executor=executor, now=now,
+            )
+        self.assertEqual(edited_page.exception.code, "invalid_continuation")
+        self.assertEqual(len(queries), 2)
+
+        older = partner.execute_query(older_request, executor=executor, now=now)
+        self.assertTrue(older["ok"])
+        self.assertEqual(queries[-1][1], latest_start - 1)
+        self.assertEqual(older["pagination"]["records_total"], 24)
+        self.assertEqual(len(older["records"]), 20)
+        self.assertEqual([action["type"] for action in older["continuation"]["actions"]], ["display_more"])
+
+        older_tail_request = next_request(older, "display_more", time_range=None)
+        older_tail = partner.execute_query(older_tail_request, executor=executor, now=now)
+        self.assertEqual(len(older_tail["records"]), 4)
+        self.assertEqual(queries[-1], queries[-2])
+        self.assertFalse(older_tail["continuation"]["can_continue"])
+        self.assertTrue(older_tail["partial"])
+        self.assertFalse(older_tail["complete"])
+        self.assertIsNone(older_tail["summary"])
+
+        earlier_total = 23
+        drifted = partner.execute_query(older_tail_request, executor=executor, now=now)
+        self.assertEqual(drifted["error"]["code"], "continuation_pagination_changed")
+
+        for changed in (
+            next_request(first, "display_more", time_range={"start": "2026-02-28T00:00:00.001Z", "end": "2026-08-31"}),
+            next_request(first, "display_more", time_range={**base["time_range"], "unknown": True}),
+            {**older_tail_request, "continuation": {**older["continuation"], "next_end": "2026-02-28T00:00:00Z"}},
+        ):
+            with self.subTest(request_kind=tuple(changed.get("time_range") or {})):
+                count = len(queries)
+                with self.assertRaises(partner.PartnerQueryError):
+                    partner.execute_query(changed, executor=executor, now=now)
+                self.assertEqual(len(queries), count)
+
+
+    def test_commission_continuation_preserves_earlier_single_millisecond(self) -> None:
+        partner = self.require_partner()
+        now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        instant = "2026-09-01T23:59:59.999Z"
+        instant_ms = 1788307199999
+        base = {
+            "operation": "get-commission", "profile": "main",
+            "scope": {"mode": "all", "all_confirmed": True},
+            "time_range": {"start": instant, "end": "2026-12-02T00:00:00Z"},
+        }
+        wire_ranges = []
+
+        def executor(request):
+            query = request["query"]
+            wire_ranges.append((query["startTime"], query["endTime"]))
+            count = 24 if query["startTime"] == instant_ms else 0
+            return {
+                "ok": True, "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
+                "profile": {"resolved_profile_id": "profile-a", "name": "main"},
+                "data": {"page": 1, "pages": 1, "pageSize": 100, "total": count,
+                         "channelCommissionInfoItems": [
+                             {"uid": str(10001 + i), "coin": "USDT", "commission": "1"} for i in range(count)
+                         ]},
+            }
+
+        def resume(result, action_type):
+            token = result["continuation"]
+            action = next(item for item in token["actions"] if item["type"] == action_type)
+            return {**base, "continuation": token, **action["request_patch"]}
+
+        first = partner.execute_query(base, executor=executor, now=now)
+        older_request = resume(first, "earlier_time_range")
+        self.assertEqual(older_request["time_range"], {"start": instant, "end": instant})
+        older = partner.execute_query(older_request, executor=executor, now=now)
+        self.assertEqual(len(older["records"]), 20)
+        tail_request = resume(older, "display_more")
+        tail = partner.execute_query(tail_request, executor=executor, now=now)
+        self.assertEqual(wire_ranges[-2:], [(instant_ms, instant_ms)] * 2)
+        self.assertEqual(len(tail["records"]), 4)
+        self.assertFalse(tail["complete"])
+        self.assertIsNone(tail["summary"])
+        self.assertFalse(tail["continuation"]["can_continue"])
+
+        for operation in ("get-commission", "list-referral-uids"):
+            raw = {**base, "operation": operation, "time_range": {"start": instant, "end": instant}}
+            with self.subTest(operation=operation), self.assertRaises(partner.PartnerQueryError) as rejected:
+                partner.execute_query(raw, executor=executor, now=now)
+            self.assertEqual(rejected.exception.code, "invalid_time_range")
+        self.assertEqual(len(wire_ranges), 3)
 
     def test_commission_month_end_leap_year_segments_are_closed_without_overlap_or_gap(self) -> None:
         partner = self.require_partner()
@@ -297,6 +467,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "channelCommissionInfoItems": [],
@@ -430,7 +601,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             "filters": {},
         }
 
-        for invalid_uid in ("10001,10002", "-1", 0, None, True, {"uid": 1}):
+        for invalid_uid in ("10001,10002", "-1", "²", "9" * 4500, 0, None, True, {"uid": 1}):
             with self.subTest(uid=invalid_uid):
                 with self.assertRaises(partner.PartnerQueryError) as exc_info:
                     partner.plan_query(
@@ -717,6 +888,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "code": "00000",
@@ -765,6 +937,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "code": "00000",
@@ -810,6 +983,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "code": "00000",
@@ -870,6 +1044,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "code": "00000",
@@ -977,6 +1152,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "weight": 20,
                 "rate_limit": {"used": {"1M": 20}, "remaining": {"1M": 1180}},
@@ -1014,6 +1190,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {"records": records, "current": 1, "pages": 1, "total": 50},
             }
@@ -1046,6 +1223,49 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
         self.assertEqual(captured_queries[0]["endTime"], captured_queries[1]["endTime"])
         self.assertEqual(second["records"][0]["uid"], "20")
 
+    def test_display_continuation_accepts_equivalent_bound_iso_time_only(self) -> None:
+        partner = self.require_partner()
+        now = datetime(2026, 7, 15, tzinfo=timezone.utc)
+        calls = []
+
+        def executor(request):
+            calls.append(dict(request["query"]))
+            return {
+                "ok": True, "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
+                "profile": {"resolved_profile_id": "profile-a", "name": "main"},
+                "data": {"records": [{"uid": str(index)} for index in range(30)], "current": 1, "pages": 1, "total": 30},
+            }
+
+        base = {
+            "operation": "list-referral-uids", "profile": "main",
+            "scope": {"mode": "all", "all_confirmed": True}, "filters": {},
+            "result_mode": "summary_with_first_20",
+            "time_range": {"start": "2026-07-08T08:00:00.0010+08:00", "end": "2026-07-09T08:00:00+08:00"},
+        }
+        first = partner.execute_query(base, executor=executor, now=now)
+        token = first["continuation"]
+        patch = token["actions"][0]["request_patch"]
+        self.assertEqual(patch, {"display_offset": 20})
+        for equivalent in (
+            base["time_range"], {"start": "2026-07-08T00:00:00.001+00:00", "end": "2026-07-09T00:00:00Z"},
+        ):
+            with self.subTest(equivalent=equivalent):
+                second = partner.execute_query(
+                    dict(base, time_range=equivalent, continuation=token, **patch), executor=executor, now=now,
+                )
+                self.assertTrue(second["ok"])
+                self.assertEqual(calls[-1], calls[0])
+                self.assertEqual(second["records"][0]["uid"], "20")
+        for changed in (
+            dict(base, time_range={**base["time_range"], "start": "2026-07-08T00:00:00.002Z"}, **patch),
+            dict(base, display_offset=21),
+        ):
+            with self.assertRaises(partner.PartnerQueryError) as exc_info:
+                partner.execute_query(dict(changed, continuation=token), executor=executor, now=now)
+            self.assertEqual(exc_info.exception.code, "continuation_patch_mismatch")
+        self.assertEqual(len(calls), 3)
+
     def test_page_continuation_tracks_seen_records_and_finishes(self) -> None:
         partner = self.require_partner()
 
@@ -1053,6 +1273,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "records": [{"uid": "10001"}, {"uid": "10002"}],
@@ -1067,7 +1288,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             "operation": "list-referral-uids",
             "profile": "main",
             "scope": {"mode": "all", "all_confirmed": True},
-            "time_range": None,
+            "time_range": {"start": "2026-07-08T08:00:00+08:00", "end": "2026-07-09T08:00:00+08:00"},
             "filters": {},
             "result_mode": "summary_with_first_20",
         }
@@ -1078,12 +1299,19 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
         )
         patch = first["continuation"]["actions"][0]["request_patch"]
         self.assertEqual(patch["records_seen"], 2)
+        self.assertEqual(first["continuation"]["account_binding"], ACCOUNT_BINDING)
 
         def second_executor(request):
             self.assertEqual(request["query"]["page"], 2)
+            self.assertEqual(request["expected_profile_id"], "profile-a")
+            self.assertEqual(request["expected_environment"], "partner_production")
+            self.assertEqual(request["expected_account_binding"], ACCOUNT_BINDING)
+            self.assertEqual(request["query"]["startTime"], partner._milliseconds("2026-07-08T00:00:00Z"))
+            self.assertEqual(request["query"]["endTime"], partner._milliseconds("2026-07-09T00:00:00Z"))
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "records": [{"uid": "10003"}],
@@ -1103,6 +1331,72 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
         self.assertFalse(second["pagination"]["has_more"])
         self.assertEqual(second["pagination"]["remaining_count"], 0)
 
+    def test_continuation_environment_and_account_binding_are_required_before_dispatch(self) -> None:
+        partner = self.require_partner()
+        now = datetime(2026, 7, 15, tzinfo=timezone.utc)
+        request = {
+            "operation": "list-referral-uids",
+            "profile": "main",
+            "scope": {"mode": "all", "all_confirmed": True},
+            "expected_environment": "partner_production",
+        }
+        first = partner.execute_query(request, now=now, executor=lambda _request: {
+            "ok": True,
+            "environment": "partner_production",
+            "account_binding": ACCOUNT_BINDING,
+            "profile": {"resolved_profile_id": "profile-a", "name": "main"},
+            "data": {"records": [{"uid": "10001"}], "current": 1, "pages": 2, "pageSize": 100, "total": 2},
+        })
+        continuation = first["continuation"]
+        patch = continuation["actions"][0]["request_patch"]
+        old_continuation = dict(continuation)
+        old_continuation.pop("account_binding", None)
+        for token, code in (
+            (dict(continuation, environment="partner_test"), "continuation_environment_mismatch"),
+            (old_continuation, "continuation_account_binding_required"),
+        ):
+            with self.subTest(code=code):
+                executor = mock.Mock(return_value={
+                    "ok": False,
+                    "environment": "partner_production",
+                    "error": {"category": "local_policy", "code": "unexpected_dispatch"},
+                })
+                with self.assertRaises(partner.PartnerQueryError) as caught:
+                    partner.execute_query(dict(request, continuation=token, **patch), executor=executor, now=now)
+                self.assertEqual(caught.exception.code, code)
+                if code == "continuation_account_binding_required":
+                    self.assertIn("page 1", str(caught.exception))
+                executor.assert_not_called()
+
+    def test_account_binding_change_stops_before_merging_the_next_page(self) -> None:
+        partner = self.require_partner()
+        calls = []
+
+        def executor(request):
+            calls.append(copy.deepcopy(request))
+            page = request["query"]["page"]
+            return {
+                "ok": True,
+                "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING if page == 1 else OTHER_ACCOUNT_BINDING,
+                "profile": {"resolved_profile_id": "profile-a", "name": "main"},
+                "data": {"records": [{"uid": str(10000 + page)}], "current": page, "pages": 2, "pageSize": 100, "total": 2},
+            }
+
+        result = partner.execute_query({
+            "operation": "list-referral-uids",
+            "profile": "main",
+            "scope": {"mode": "all", "all_confirmed": True},
+            "result_mode": "complete_list",
+        }, executor=executor, now=datetime(2026, 7, 15, tzinfo=timezone.utc))
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "continuation_account_binding_mismatch")
+        self.assertEqual(result["records"], [{"uid": "10001"}])
+        self.assertEqual(result["continuation"]["restart_from_page"], 1)
+        self.assertNotIn("expected_account_binding", calls[0])
+        self.assertEqual(calls[1]["expected_account_binding"], ACCOUNT_BINDING)
+
     def test_page_continuation_rejects_total_drift_between_calls(self) -> None:
         partner = self.require_partner()
         base_request = {
@@ -1119,6 +1413,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {"records": [{"uid": "1"}], "current": 1, "pages": 2, "pageSize": 100, "total": 2},
             },
@@ -1130,6 +1425,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {"records": [{"uid": "2"}], "current": 2, "pages": 2, "pageSize": 100, "total": 3},
             },
@@ -1146,6 +1442,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
         response = {
             "ok": True,
             "environment": "partner_production",
+            "account_binding": ACCOUNT_BINDING,
             "profile": {"resolved_profile_id": "profile-a", "name": "main"},
             "weight": 20,
             "rate_limit": {"used": {}, "remaining": {}},
@@ -1182,6 +1479,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "weight": 20,
                 "rate_limit": {"used": {}, "remaining": {}},
@@ -1214,6 +1512,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
         response = {
             "ok": True,
             "environment": "partner_production",
+            "account_binding": ACCOUNT_BINDING,
             "profile": {"resolved_profile_id": "profile-a", "name": "main"},
             "weight": 20,
             "rate_limit": {"used": {}, "remaining": {}},
@@ -1257,6 +1556,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
         response = {
             "ok": True,
             "environment": "partner_production",
+            "account_binding": ACCOUNT_BINDING,
             "profile": {"resolved_profile_id": "profile-a", "name": "main"},
             "weight": 20,
             "rate_limit": {"used": {}, "remaining": {}},
@@ -1309,6 +1609,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "weight": 10,
                 "rate_limit": {"used": {}, "remaining": {}},
@@ -1339,6 +1640,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "weight": 20,
                 "rate_limit": {"used": {}, "remaining": {}},
@@ -1364,6 +1666,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "weight": 20,
                 "rate_limit": {"used": {}, "remaining": {}},
@@ -1407,6 +1710,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "weight": 10,
                 "rate_limit": {"used": {}, "remaining": {}},
@@ -1431,14 +1735,15 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
                 "profile": "main",
                 "scope": {"mode": "uids", "uids": [10001]},
                 "time_range": {
-                    "start": "2026-07-01T00:00:00Z",
-                    "end": "2026-07-10T00:00:00Z",
+                    "start": "2026-07-01",
+                    "end": "2026-07-10",
                 },
                 "filters": {"product_type": "SPOT"},
             },
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "weight": 10,
                 "rate_limit": {"used": {}, "remaining": {}},
@@ -1466,6 +1771,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "weight": 10,
                 "rate_limit": {"used": {"1M": 1200}, "remaining": {"1M": 0}},
@@ -1488,6 +1794,32 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
         self.assertEqual(result["pagination"]["records_total"], 150)
         self.assertEqual(result["pagination"]["remaining_count"], 50)
         self.assertEqual(result["pagination"]["pages_total"], 2)
+
+    def test_account_binding_change_stops_before_merging_the_next_uid_batch(self) -> None:
+        partner = self.require_partner()
+        calls = []
+
+        def executor(request):
+            calls.append(copy.deepcopy(request))
+            requested = request["query"]["userIds"].split(",")
+            return {
+                "ok": True,
+                "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING if len(calls) == 1 else OTHER_ACCOUNT_BINDING,
+                "profile": {"resolved_profile_id": "profile-a", "name": "main"},
+                "data": [{"uid": uid, "isRefferal": True} for uid in requested],
+            }
+
+        result = partner.execute_query({
+            "operation": "verify-referrals",
+            "profile": "main",
+            "scope": {"mode": "uids", "uids": [str(10000 + index) for index in range(101)]},
+        }, executor=executor, now=datetime(2026, 7, 15, tzinfo=timezone.utc))
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "continuation_account_binding_mismatch")
+        self.assertEqual(result["pagination"]["records_fetched"], 100)
+        self.assertEqual(calls[1]["expected_account_binding"], ACCOUNT_BINDING)
 
     def test_partner_error_projection_hides_unknown_details(self) -> None:
         partner = self.require_partner()
@@ -1641,6 +1973,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": [{"uid": "10001", "isRefferal": True}],
             }
@@ -1677,6 +2010,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": [
                     {"uid": "10001", "isRefferal": True},
@@ -1699,6 +2033,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "weight": 20,
                 "rate_limit": {"used": {"1M": 1200}, "remaining": {"1M": 0}},
@@ -1735,6 +2070,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {"records": [{"uid": str(current)}], "current": current, "pages": 2, "pageSize": 100, "total": 2},
             }
@@ -1764,6 +2100,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {"records": [{"uid": "10001"}], "current": page, "pages": 2, "pageSize": 100, "total": 2},
             }
@@ -1791,6 +2128,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {"records": [{"uid": "10001"}], "current": 1, "pages": 1, "total": 2},
             }
@@ -1818,6 +2156,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "channelCommissionInfoItems": [{"uid": "10001", "coin": "USDT", "commission": "1.25"}],
@@ -1861,6 +2200,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {"records": [row], "current": page, "pages": 2, "pageSize": 100, "total": 2},
             }
@@ -1960,6 +2300,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "availableBalance": "1",
@@ -1992,6 +2333,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": [{"uid": 10001, "is_referral": False}],
             },
@@ -2049,6 +2391,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "records": [{"uid": "10001"}],
@@ -2084,6 +2427,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
                     response = {
                         "ok": True,
                         "environment": "partner_production",
+                        "account_binding": ACCOUNT_BINDING,
                         "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                         "data": {
                             "records": [{"uid": "10001"}],
@@ -2167,11 +2511,65 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], "invalid_partner_origin")
         self.assertIsNone(result["environment"])
 
+    def test_expected_environment_preserves_local_profile_error_before_resolution(self) -> None:
+        partner = self.require_partner()
+        executor = mock.Mock(return_value={
+            "ok": False,
+            "environment": None,
+            "error": {"category": "profile_vault", "code": "profile_unavailable"},
+        })
+
+        result = partner.execute_query(
+            {
+                "operation": "list-referral-uids",
+                "profile": "main",
+                "expected_environment": "partner_test",
+                "scope": {"mode": "all", "all_confirmed": True},
+                "result_mode": "complete_list",
+            },
+            executor=executor,
+            now=datetime(2026, 7, 15, tzinfo=timezone.utc),
+        )
+
+        executor.assert_called_once()
+        self.assertEqual(executor.call_args.args[0]["expected_environment"], "partner_test")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["category"], "profile_vault")
+        self.assertEqual(result["error"]["code"], "profile_unavailable")
+        self.assertIsNone(result["environment"])
+        self.assertEqual(result["records"], [])
+
+    def test_expected_environment_rejects_records_from_mismatched_environment(self) -> None:
+        partner = self.require_partner()
+
+        result = partner.execute_query(
+            {
+                "operation": "list-referral-uids",
+                "profile": "main",
+                "expected_environment": "partner_test",
+                "scope": {"mode": "all", "all_confirmed": True},
+                "result_mode": "complete_list",
+            },
+            executor=lambda _request: {
+                "ok": True,
+                "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
+                "profile": {"resolved_profile_id": "profile-a", "name": "main"},
+                "data": {"records": [{"uid": "10001"}], "current": 1, "pages": 1, "total": 1},
+            },
+            now=datetime(2026, 7, 15, tzinfo=timezone.utc),
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "expected_partner_environment_mismatch")
+        self.assertEqual(result["records"], [])
+
     def test_continuation_preserves_local_pre_rest_error_without_environment(self) -> None:
         partner = self.require_partner()
         base_request = {
             "operation": "list-referral-uids",
             "profile": "main",
+            "expected_environment": "partner_production",
             "scope": {"mode": "all", "all_confirmed": True},
             "time_range": None,
             "filters": {},
@@ -2183,6 +2581,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "records": [{"uid": "10001"}],
@@ -2226,6 +2625,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_production" if page == 1 else "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "records": [{"uid": str(10000 + page)}],
@@ -2296,6 +2696,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_production",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "records": [{"uid": "10001"}],
@@ -2314,6 +2715,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "records": [{"uid": "10002"}],
@@ -2349,6 +2751,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "weight": 20,
                 "rate_limit": {"used": {}, "remaining": {}},
@@ -2395,6 +2798,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "weight": 20,
                 "rate_limit": {"used": {"10S": 20}, "remaining": {"10S": 480}},
@@ -2429,6 +2833,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": [{"uid": "10001"}],
             },
@@ -2481,6 +2886,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"name": "main"},
                 "data": [{"uid": "10001", "isRefferal": True}],
             },
@@ -2505,6 +2911,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "data": [
@@ -2541,6 +2948,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": data,
             }
@@ -2575,6 +2983,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "channelUserInfoItemList": [{"uid": "10001"}],
@@ -2607,6 +3016,55 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
                 now=datetime(2026, 7, 17, tzinfo=timezone.utc),
             )
         self.assertEqual(exc_info.exception.code, "invalid_continuation")
+
+    def test_sub_agent_query_sends_calendar_dates_without_converting_to_milliseconds(self) -> None:
+        partner = self.require_partner()
+        query = {
+            "operation": "get-sub-agent-stats",
+            "profile": "main",
+            "scope": {"mode": "all", "all_confirmed": True},
+            "time_range": {"start": "2026-07-15", "end": "2026-07-16"},
+            "filters": {"product_type": "SPOT"},
+        }
+        now = datetime(2026, 7, 17, tzinfo=timezone.utc)
+        plan = partner.plan_query(query, now=now)
+        body = partner.build_executor_requests(plan)[0]["body"]
+        self.assertEqual((body["startTime"], body["endTime"]), ("2026-07-15", "2026-07-16"))
+        for start, end in (("1784073600000", "1784160000000"), ("2026-7-5", "2026-07-16")):
+            with self.subTest(start=start):
+                query["time_range"] = {"start": start, "end": end}
+                with self.assertRaisesRegex(partner.PartnerQueryError, "YYYY-MM-DD"):
+                    partner.plan_query(query, now=now)
+
+    def test_date_continuation_cannot_reinterpret_iso_timestamp_as_calendar_date(self) -> None:
+        partner = self.require_partner()
+        now = datetime(2026, 7, 17, tzinfo=timezone.utc)
+        request = {
+            "operation": "get-sub-agent-stats", "profile": "main",
+            "scope": {"mode": "all", "all_confirmed": True}, "filters": {"product_type": "SPOT"},
+            "time_range": {"start": "2026-07-15", "end": "2026-07-16"},
+        }
+        data = {"records": [{"subAffiliateUid": str(10000 + value)} for value in range(30)],
+                "current": 1, "pages": 1, "total": 30, "size": 100}
+        calls = []
+
+        def executor(payload):
+            calls.append(payload["body"])
+            return {"ok": True, "environment": "partner_production", "data": data,
+                    "account_binding": ACCOUNT_BINDING,
+                    "profile": {"resolved_profile_id": "profile-a", "name": "main"}}
+
+        first = partner.execute_query(request, executor=executor, now=now)
+        token = first["continuation"]
+        patch = token["actions"][0]["request_patch"]
+        continued = dict(request, continuation=token, **patch)
+        self.assertTrue(partner.execute_query(continued, executor=executor, now=now)["ok"])
+        self.assertEqual(calls[1], calls[0])
+        timestamp_range = {"start": "2026-07-15T00:00:00Z", "end": "2026-07-16T00:00:00Z"}
+        with self.assertRaises(partner.PartnerQueryError) as exc_info:
+            partner.execute_query(dict(continued, time_range=timestamp_range), executor=executor, now=now)
+        self.assertEqual(exc_info.exception.code, "continuation_patch_mismatch")
+        self.assertEqual(len(calls), 2)
 
     def test_test_environment_sub_agent_query_uses_documented_null_time_contract(self) -> None:
         partner = self.require_partner()
@@ -2743,6 +3201,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "records": [{"uid": "10001"}],
@@ -2772,6 +3231,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {"records": [], "current": 0, "pages": 0, "pageSize": 100, "total": 0},
             },
@@ -2797,6 +3257,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "records": [{
@@ -2843,6 +3304,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {"records": [{"uid": "1"}], "current": 1, "pages": 2, "pageSize": 100, "total": 31},
             },
@@ -2853,6 +3315,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "records": [{"uid": str(index)} for index in range(2, 32)],
@@ -2893,6 +3356,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             return {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {"records": page_rows, "current": page, "pages": 2, "pageSize": 100, "total": 30},
             }
@@ -2924,6 +3388,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
         response = {
             "ok": True,
             "environment": "partner_test",
+            "account_binding": ACCOUNT_BINDING,
             "profile": {"resolved_profile_id": "profile-a", "name": "main"},
             "data": {"records": [{"uid": "10001"}], "current": 1, "pages": 1, "pageSize": 100, "total": 1},
         }
@@ -2950,6 +3415,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {"records": [{"uid": "10001"}], "page": 1, "pages": 1, "pageSize": 100, "total": 1},
             },
@@ -2983,6 +3449,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {"records": [{"uid": "10001"}], "current": 1, "pages": 2, "pageSize": 100, "total": 2},
             },
@@ -3015,6 +3482,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "records": [{"uid": "10001"}],
@@ -3050,6 +3518,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "records": [{"uid": "10001"}],
@@ -3090,6 +3559,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": [{"uid": uid_value, "isRefferal": True} for uid_value in uids],
             },
@@ -3117,6 +3587,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": [{"uid": uid_value, "isRefferal": True} for uid_value in uids],
             },
@@ -3144,6 +3615,7 @@ class WeexPartnerCliPolicyTests(unittest.TestCase):
             executor=lambda _request: {
                 "ok": True,
                 "environment": "partner_test",
+                "account_binding": ACCOUNT_BINDING,
                 "profile": {"resolved_profile_id": "profile-a", "name": "main"},
                 "data": {
                     "records": [{

@@ -7,6 +7,7 @@ import argparse
 import calendar
 import copy
 import json
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -42,11 +43,15 @@ TIME_STATE_BASE_FIELDS = {
 TIME_SEGMENT_FIELDS = {"segment_days", "segment_months"}
 CONTINUATION_FIELDS = {
     "can_continue", "stop_reason", "next_end", "segment_days", "segment_months", "time_state",
-    "resolved_profile_id", "environment", "expected_environment", "query_scope",
+    "resolved_profile_id", "account_binding", "environment", "expected_environment", "query_scope",
     "operation", "contract_version", "filters", "result_mode", "time_range",
     "original_time_range", "source_pagination", "actions", "restart_required",
     "restart_from_page", "usage_warnings",
 }
+CONTINUATION_RESTART_ERRORS = {
+    "continuation_account_binding_required", "continuation_environment_mismatch",
+}
+CONTINUATION_RESTART_ACTION = "Restart the Partner query from page 1 without the continuation."
 CONTINUATION_USAGE_WARNING_CODES = {
     "continuation_reuse_may_repeat_or_overwrite",
     "offset_pagination_data_may_change",
@@ -134,7 +139,7 @@ OPERATION_POLICIES: Dict[str, OperationPolicy] = {
     ),
     "get-sub-agent-stats": OperationPolicy(
         endpoint="partner.query-sub-channel-transactions",
-        time_format="milliseconds",
+        time_format="date",
         time_required=True,
         scope_rule="optional_single_or_confirmed_all",
         product_type="required",
@@ -331,7 +336,7 @@ def _as_utc_datetime(value: str) -> datetime:
     if not raw:
         raise PartnerQueryError("invalid_time_range", "Time values cannot be empty.")
     if len(raw) == 10:
-        parsed = datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        parsed = datetime.combine(_parse_date(raw), datetime.min.time(), tzinfo=timezone.utc)
     else:
         try:
             parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
@@ -410,10 +415,14 @@ def _subtract_calendar_months(value: datetime, months: int) -> datetime:
 
 
 def _parse_date(value: str) -> date:
+    raw = str(value)
     try:
-        return datetime.strptime(str(value), "%Y-%m-%d").date()
+        parsed = datetime.strptime(raw, "%Y-%m-%d").date()
     except ValueError as exc:
         raise PartnerQueryError("invalid_time_range", "Date values must use YYYY-MM-DD.") from exc
+    if parsed.isoformat() != raw:
+        raise PartnerQueryError("invalid_time_range", "Date values must use YYYY-MM-DD.")
+    return parsed
 
 
 def _normalize_uid(value: Any) -> str:
@@ -421,8 +430,11 @@ def _normalize_uid(value: Any) -> str:
         raise PartnerQueryError("invalid_uid", "UID values must be positive decimal integers.")
     if isinstance(value, int):
         normalized = value
-    elif isinstance(value, str) and value.strip().isdigit():
-        normalized = int(value.strip())
+    elif isinstance(value, str) and value.strip().isdecimal():
+        try:
+            normalized = int(value.strip())
+        except ValueError as exc:
+            raise PartnerQueryError("invalid_uid", "UID values must fit a positive signed 64-bit integer.") from exc
     else:
         raise PartnerQueryError("invalid_uid", "UID values must be positive decimal integers.")
     if normalized <= 0 or normalized > MAX_UID:
@@ -550,6 +562,7 @@ def _normalize_time_range(
     now: datetime,
     *,
     validated_month_continuation_action: bool = False,
+    allow_bound_single_millisecond: bool = False,
 ) -> tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     continuation = {"can_continue": False, "stop_reason": "no_time_continuation"}
     raw_range = request.get("time_range")
@@ -600,6 +613,8 @@ def _normalize_time_range(
         end_date = _parse_date(str(raw_range["end"]))
         if start_date > end_date:
             raise PartnerQueryError("invalid_time_range", "Start date must not be after end date.")
+        if policy.endpoint == "partner.query-sub-channel-transactions" and start_date == end_date:
+            raise PartnerQueryError("invalid_time_range", "Start date must be before end date.")
         return {
             "source": "user",
             "requested_start": start_date.isoformat(),
@@ -610,7 +625,13 @@ def _normalize_time_range(
 
     requested_start = _as_utc_datetime(str(raw_range["start"]))
     requested_end = _as_utc_datetime(str(raw_range["end"]))
-    if requested_start >= requested_end:
+    same_millisecond = (
+        policy.endpoint == "partner.get-affiliate-commission"
+        and _format_utc(requested_start) == _format_utc(requested_end)
+    )
+    if requested_start > requested_end or (
+        (requested_start == requested_end or same_millisecond) and not allow_bound_single_millisecond
+    ):
         raise PartnerQueryError("invalid_time_range", "Start time must be before end time.")
     actual_start = requested_start
     actual_end = requested_end
@@ -703,6 +724,7 @@ def _select_continuation_action(
     continuation: Mapping[str, Any],
     request: Mapping[str, Any],
     *,
+    time_format: str,
     page: int,
     display_offset: int,
     records_seen: int,
@@ -721,13 +743,29 @@ def _select_continuation_action(
     if records_seen != 0:
         request_patch["records_seen"] = records_seen
     raw_time_range = request.get("time_range")
+    if isinstance(raw_time_range, Mapping):
+        unknown_time_fields = sorted(set(raw_time_range) - TIME_RANGE_FIELDS)
+        if unknown_time_fields:
+            raise PartnerQueryError(
+                "invalid_time_range",
+                "time_range contains unsupported fields: " + ", ".join(unknown_time_fields) + ".",
+            )
     if raw_time_range is not None:
         compact = _compact_time_range(raw_time_range)
         if compact is None:
             raise PartnerQueryError("continuation_patch_mismatch", "Continuation time patch is invalid.")
-        if compact != _compact_time_range(continuation.get("time_range")):
+        bound = _compact_time_range(continuation.get("time_range"))
+        if compact != bound and not _same_continuation_wire_range(compact, bound, time_format=time_format):
             request_patch["time_range"] = compact
 
+    original_range = (
+        _compact_time_range(continuation.get("original_time_range"))
+        if isinstance(continuation.get("time_state"), Mapping)
+        else None
+    )
+    echoes_original_range = "time_range" in request_patch and _same_continuation_wire_range(
+        request_patch["time_range"], original_range, time_format=time_format,
+    )
     matches: List[Dict[str, Any]] = []
     for action in actions:
         if not isinstance(action, Mapping) or not isinstance(action.get("request_patch"), Mapping):
@@ -736,7 +774,10 @@ def _select_continuation_action(
             action["request_patch"],
             base_time_range=continuation.get("time_range"),
         )
-        if candidate == request_patch:
+        action_request_patch = request_patch
+        if echoes_original_range and action.get("type") in {"display_more", "next_page"}:
+            action_request_patch = {key: value for key, value in request_patch.items() if key != "time_range"}
+        if candidate == action_request_patch:
             matches.append(dict(action))
     if len(matches) != 1:
         raise PartnerQueryError(
@@ -744,6 +785,25 @@ def _select_continuation_action(
             "Apply exactly one unchanged continuation action request_patch.",
         )
     return matches[0]
+
+
+def _same_continuation_wire_range(
+    candidate: Mapping[str, str], bound: Optional[Mapping[str, str]], *, time_format: str,
+) -> bool:
+    if bound is None:
+        return False
+    try:
+        keys = ("actual_start", "actual_end")
+        if time_format == "milliseconds":
+            return all(
+                _format_utc(_as_utc_datetime(candidate[key])) == _format_utc(_as_utc_datetime(bound[key]))
+                for key in keys
+            )
+        if time_format == "date":
+            return all(_parse_date(candidate[key]) == _parse_date(bound[key]) for key in keys)
+    except (PartnerQueryError, ValueError, OverflowError):
+        return False
+    return False
 
 
 def _advance_time_continuation(
@@ -840,6 +900,11 @@ def plan_query(request: Mapping[str, Any], *, now: Optional[datetime] = None) ->
                 "invalid_continuation",
                 "continuation must bind a valid Partner environment.",
             )
+        if expected_environment is not None and continuation_environment != expected_environment:
+            raise PartnerQueryError(
+                "continuation_environment_mismatch",
+                "The continuation environment does not match the expected Partner environment.",
+            )
         preliminary_binding = {
             "query_scope": scope,
             "operation": operation,
@@ -857,14 +922,19 @@ def plan_query(request: Mapping[str, Any], *, now: Optional[datetime] = None) ->
         selected_action = _select_continuation_action(
             raw_continuation,
             request,
+            time_format=policy.time_format,
             page=page,
             display_offset=display_offset,
             records_seen=records_seen,
         )
+    continuing_same_segment = (
+        isinstance(selected_action, Mapping)
+        and selected_action.get("type") in {"display_more", "next_page"}
+    )
     time_request: Mapping[str, Any] = request
     if (
         isinstance(raw_continuation, Mapping)
-        and request.get("time_range") is None
+        and (request.get("time_range") is None or continuing_same_segment)
         and _compact_time_range(raw_continuation.get("time_range")) is not None
     ):
         continuation_time = _compact_time_range(raw_continuation.get("time_range")) or {}
@@ -873,6 +943,18 @@ def plan_query(request: Mapping[str, Any], *, now: Optional[datetime] = None) ->
             "start": continuation_time["actual_start"],
             "end": continuation_time["actual_end"],
         }
+    reuses_closed_month_segment = False
+    if continuing_same_segment and policy.max_months and time_request.get("time_range") is not None:
+        time_state = raw_continuation.get("time_state") or {}
+        if time_state.get("segment_months") == policy.max_months:
+            bound_start = _as_utc_datetime(time_request["time_range"]["start"])
+            bound_end = _as_utc_datetime(time_request["time_range"]["end"])
+            if bound_end < _as_utc_datetime(str(time_state["original_end"])):
+                # An earlier segment ends one millisecond before its calendar month boundary.
+                reuses_closed_month_segment = bound_start == max(
+                    _as_utc_datetime(str(time_state["original_start"])),
+                    _subtract_calendar_months(bound_end + timedelta(milliseconds=1), policy.max_months),
+                )
     if (
         operation == "get-sub-agent-stats"
         and expected_environment == "partner_test"
@@ -890,15 +972,24 @@ def plan_query(request: Mapping[str, Any], *, now: Optional[datetime] = None) ->
             "stop_reason": "partner_test_upstream_default_has_no_continuation",
         }
     else:
+        month_continuation = (
+            policy.max_months is not None
+            and isinstance(selected_action, Mapping)
+            and (selected_action.get("type") == "earlier_time_range" or reuses_closed_month_segment)
+        )
+        bound_time_state = (raw_continuation or {}).get("time_state")
+        # A closed commission segment containing one UTC millisecond has equal endpoints.
+        single_millisecond = (
+            operation == "get-commission" and month_continuation
+            and isinstance(bound_time_state, Mapping)
+            and bound_time_state.get("segment_months") == policy.max_months
+        )
         time_range, time_continuation = _normalize_time_range(
             time_request,
             policy,
             current_time,
-            validated_month_continuation_action=(
-                isinstance(selected_action, Mapping)
-                and selected_action.get("type") == "earlier_time_range"
-                and policy.max_months is not None
-            ),
+            validated_month_continuation_action=month_continuation,
+            allow_bound_single_millisecond=single_millisecond,
         )
     time_continuation = _advance_time_continuation(
         time_continuation,
@@ -962,6 +1053,11 @@ def _base_executor_request(plan: Mapping[str, Any]) -> Dict[str, Any]:
     }
     if plan.get("expected_environment") is not None:
         request_payload["expected_environment"] = plan["expected_environment"]
+    continuation = plan.get("input_continuation")
+    if continuation:
+        request_payload["expected_profile_id"] = continuation["resolved_profile_id"]
+        request_payload["expected_account_binding"] = continuation["account_binding"]
+        request_payload.setdefault("expected_environment", continuation["environment"])
     return request_payload
 
 
@@ -1434,6 +1530,7 @@ def build_local_error_envelope(
     category: str = "local_validation",
     recovery_action: str = "Correct the request fields described by this error and submit a new query.",
 ) -> Dict[str, Any]:
+    restart_required = code in CONTINUATION_RESTART_ERRORS
     return {
         "ok": False,
         "complete": False,
@@ -1462,6 +1559,7 @@ def build_local_error_envelope(
             "stop_reason": "local_request_error",
             "actions": [],
             "usage_warnings": [],
+            **({"restart_required": True, "restart_from_page": 1} if restart_required else {}),
         },
         "rate_limit": {"used": {}, "remaining": {}},
         "warnings": [],
@@ -1469,13 +1567,14 @@ def build_local_error_envelope(
             "category": category,
             "code": code,
             "message": message,
-            "recovery_action": recovery_action,
+            "recovery_action": CONTINUATION_RESTART_ACTION if restart_required else recovery_action,
         },
     }
 
 
 CONTINUATION_BINDING_FIELDS = (
     "resolved_profile_id",
+    "account_binding",
     "environment",
     "expected_environment",
     "query_scope",
@@ -1526,6 +1625,11 @@ def _validate_continuation_integrity(continuation: Mapping[str, Any]) -> None:
         raise PartnerQueryError(
             "invalid_continuation",
             "continuation must bind a resolved_profile_id.",
+        )
+    if not _is_account_binding(continuation.get("account_binding")):
+        raise PartnerQueryError(
+            "continuation_account_binding_required",
+            "The continuation does not have a valid account binding. " + CONTINUATION_RESTART_ACTION,
         )
     usage_warnings = continuation.get("usage_warnings")
     if (
@@ -1678,17 +1782,28 @@ def _validate_continuation_integrity(continuation: Mapping[str, Any]) -> None:
         segment_value = int(state[state_segment_field])
     except (KeyError, TypeError, ValueError) as exc:
         raise PartnerQueryError("invalid_continuation", "Continuation time_state is invalid.") from exc
+    single_millisecond_final_segment = (
+        continuation.get("operation") == "get-commission"
+        and state_segment_field == "segment_months"
+        and segment_value == OPERATION_POLICIES["get-commission"].max_months
+        and original_start == remaining_start == remaining_end == current_start == current_end < original_end
+        and original_start < _subtract_calendar_months(original_end, segment_value)
+    )
     if not (
         segment_value > 0
-        and state_segment_field in segment_fields
         and original_start == remaining_start
-        and original_start <= remaining_end == current_start < current_end <= original_end
+        and original_start <= remaining_end == current_start <= current_end <= original_end
+        and (current_start < current_end or single_millisecond_final_segment)
     ):
         raise PartnerQueryError("invalid_continuation", "Continuation time_state is invalid.")
-    if continuation.get("can_continue") and (
-        str(continuation.get("next_end")) != _format_utc(remaining_end)
-        or continuation.get(state_segment_field) != segment_value
-    ):
+    if remaining_start < remaining_end:
+        if (
+            segment_fields != {state_segment_field}
+            or str(continuation.get("next_end")) != _format_utc(remaining_end)
+            or continuation.get(state_segment_field) != segment_value
+        ):
+            raise PartnerQueryError("invalid_continuation", "Continuation time state is invalid.")
+    elif segment_fields or "next_end" in continuation:
         raise PartnerQueryError("invalid_continuation", "Continuation time state is invalid.")
 
     original_time_range = continuation.get("original_time_range")
@@ -1735,7 +1850,7 @@ def _validate_continuation_integrity(continuation: Mapping[str, Any]) -> None:
             "actual_start": _format_utc(expected_start),
             "actual_end": _format_utc(expected_end),
         }
-        if _compact_time_range(patch.get("time_range")) != expected_range:
+        if _canonical_action_patch(patch, base_time_range=current_range) != {"time_range": expected_range}:
             raise PartnerQueryError("invalid_continuation", "Continuation time action is invalid.")
     elif (remaining_start >= remaining_end or not continuation.get("can_continue")) and earlier_actions:
         raise PartnerQueryError("invalid_continuation", "Continuation time action is invalid.")
@@ -1812,11 +1927,16 @@ def _unwrap_records(response: Mapping[str, Any]) -> tuple[List[Mapping[str, Any]
     return [], metadata
 
 
+def _is_account_binding(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value) is not None
+
+
 def _continuation_binding(
     plan: Mapping[str, Any],
     profile: Mapping[str, Any],
     *,
     environment: str,
+    account_binding: Optional[str] = None,
     records_total: Optional[int] = None,
     pages_total: Optional[int] = None,
     current_page: Optional[int] = None,
@@ -1836,6 +1956,8 @@ def _continuation_binding(
         "result_mode": str(plan.get("result_mode") or ""),
         "time_range": _compact_time_range(plan.get("time_range")),
     }
+    if account_binding is not None:
+        binding["account_binding"] = account_binding
     time_state = (plan.get("continuation") or {}).get("time_state")
     if isinstance(time_state, Mapping):
         binding["time_state"] = dict(time_state)
@@ -1971,6 +2093,7 @@ def execute_query(
     current_page_result: Optional[int] = None
     resolved_profile: Dict[str, Any] = {}
     resolved_environment: Optional[str] = None
+    resolved_account_binding = (plan.get("input_continuation") or {}).get("account_binding")
     last_rate_limit: Dict[str, Any] = {"used": {}, "remaining": {}}
     last_weight: Optional[int] = None
     seen_record_identities: set[tuple[str, ...]] = set()
@@ -1989,6 +2112,7 @@ def execute_query(
                 plan,
                 resolved_profile,
                 environment=str(resolved_environment),
+                account_binding=resolved_account_binding,
                 records_total=records_total if pages_total else None,
                 pages_total=pages_total if pages_total else None,
             )
@@ -2037,6 +2161,12 @@ def execute_query(
         target = executor_request["body"] if executor_request["body"] else executor_request["query"]
         request_start_page = int(target.get(policy.page_field, 1)) if policy.page_field else 1
         while True:
+            if resolved_profile.get("resolved_profile_id"):
+                executor_request["expected_profile_id"] = resolved_profile["resolved_profile_id"]
+            if resolved_environment is not None:
+                executor_request["expected_environment"] = resolved_environment
+            if resolved_account_binding is not None:
+                executor_request["expected_account_binding"] = resolved_account_binding
             response = executor(executor_request)
             response_environment = response.get("environment")
             previously_resolved_environment = resolved_environment
@@ -2069,7 +2199,8 @@ def execute_query(
             elif response_environment in PARTNER_ENVIRONMENTS and resolved_environment is None:
                 resolved_environment = str(response_environment)
             if environment_error is None and (
-                plan.get("expected_environment") is not None
+                not allows_unresolved_environment
+                and plan.get("expected_environment") is not None
                 and response_environment != plan.get("expected_environment")
             ):
                 environment_error = {
@@ -2169,6 +2300,27 @@ def execute_query(
                         },
                         failed_page=request_start_page,
                     )
+            response_account_binding = response.get("account_binding")
+            if not _is_account_binding(response_account_binding):
+                return partial_result(
+                    {
+                        "category": "schema",
+                        "code": "invalid_partner_account_binding",
+                        "message": "Partner executor response is missing a valid account binding.",
+                    },
+                    failed_page=int(target.get(policy.page_field, 1)) if policy.page_field else None,
+                )
+            if resolved_account_binding is not None and response_account_binding != resolved_account_binding:
+                return partial_result(
+                    {
+                        "category": "completeness",
+                        "code": "continuation_account_binding_mismatch",
+                        "message": "The saved Partner account or API route changed.",
+                        "recovery_action": CONTINUATION_RESTART_ACTION,
+                    },
+                    failed_page=int(target.get(policy.page_field, 1)) if policy.page_field else None,
+                )
+            resolved_account_binding = response_account_binding
             try:
                 records, metadata = _unwrap_records(response)
             except PartnerQueryError as exc:
@@ -2329,7 +2481,10 @@ def execute_query(
             source_pagination = (
                 (plan.get("input_continuation") or {}).get("source_pagination")
             )
-            if isinstance(source_pagination, Mapping):
+            if (
+                isinstance(source_pagination, Mapping)
+                and (plan.get("selected_action") or {}).get("type") in {"display_more", "next_page"}
+            ):
                 try:
                     continuation_total = int(source_pagination["records_total"])
                     continuation_pages = int(source_pagination["pages_total"])
@@ -2594,6 +2749,7 @@ def execute_query(
         plan,
         resolved_profile,
         environment=str(resolved_environment),
+        account_binding=resolved_account_binding,
         records_total=records_total,
         pages_total=pages_total if policy.page_field else 1,
         current_page=current_page_result if policy.page_field else 1,

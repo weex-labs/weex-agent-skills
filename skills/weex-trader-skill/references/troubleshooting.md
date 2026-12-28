@@ -18,10 +18,26 @@ Symptom:
 
 Action:
 
-- run `scripts/weex_runtime_setup.py --pretty` with the same launcher when you want one command to recover `pip` + install `requirements.lock` with hash verification
-- private contract and spot CLIs will also auto-attempt that helper before they give up on missing dependencies
+- run `scripts/weex_runtime_setup.py --pretty` with the same launcher to recover `pip`, install `requirements.lock`, and verify the pinned MCP runtime
+- private contract and spot CLIs will also auto-attempt that helper on missing dependencies unless `--dry-run` is set
 - install `requirements.lock` with `--require-hashes` using the same interpreter used to launch the scripts
 - retry with the same launcher (`py -3` on Windows, `python3` on macOS/Linux)
+
+### MCP Package Or Contract Is Not Ready
+
+Symptom:
+
+- `mcp_package_missing` or `mcp_version_mismatch`
+- `mcp_runtime_incompatible` or `mcp_contract_mismatch`
+- preflight reports `runtime.mcp.package_ok: false` or `manifest_ok: false`
+
+Action:
+
+- run `python3 scripts/weex_doctor.py mcp --pretty` (`py -3` on Windows)
+- install the exact verified wheel selected by `references/mcp-capability-mapping.json`; do not substitute a same-version wheel with different hashes
+- repair the installed package when the tool/schema/manifest digest does not match
+- full setup needs a verified MCP runtime as well as `requirements.lock`; for a source-only install, supply the pinned wheel as described in [Installing the verified MCP wheel](script-operations.md#installing-the-verified-mcp-wheel)
+- retry reads after the package and manifest are ready. The read-only doctor does not verify Trade execution for this candidate. For a trading issue, use the normal preview flow for the intended saved profile and trading mode; never fall back to direct REST
 
 ### Invalid Runtime Environment Override
 
@@ -71,7 +87,7 @@ Action:
 
 - verify the intended saved profile is selected
 - re-check the saved API Key, Secret Key, and Passphrase
-- review `references/auth-and-signing.md`
+- review `references/auth-and-signing.md`; Trader selects the profile and MCP owns the actual signing/transport boundary
 
 ### Broken Or Missing Default Profile
 
@@ -156,6 +172,7 @@ Useful first checks:
 ```bash
 python3 scripts/weex_profiles_en.py list --pretty
 python3 scripts/weex_vault_en.py status --pretty
+python3 scripts/weex_doctor.py mcp --pretty
 python3 scripts/weex_contract_api.py list-endpoints --pretty
 python3 scripts/weex_spot_api.py list-endpoints --pretty
 ```

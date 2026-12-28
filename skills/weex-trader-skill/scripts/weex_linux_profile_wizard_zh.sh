@@ -7,6 +7,7 @@ PROFILE_CLI="$SCRIPT_DIR/weex_profiles_zh.py"
 VAULT_CLI="$SCRIPT_DIR/weex_vault_zh.py"
 MSG_ERROR_PREFIX='错误：'
 MSG_REQUIRED_EMPTY='该字段不能为空。'
+MSG_INPUT_ENDED='输入已结束，未完成账号设置。'
 MSG_YES_NO='请输入 yes/no，或输入 y/n。'
 MSG_NOT_LINUX='该脚本仅用于 Linux。'
 MSG_PROFILE_CLI_MISSING="找不到 $PROFILE_CLI"

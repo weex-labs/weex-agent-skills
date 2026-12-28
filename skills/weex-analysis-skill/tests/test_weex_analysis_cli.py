@@ -340,8 +340,184 @@ class SnapshotAnalysisTests(unittest.TestCase):
 
 
 class FillAnalysisTests(unittest.TestCase):
+    def test_fill_fees_are_grouped_without_cross_asset_subtraction(self) -> None:
+        payload = {"fills": [
+            {"symbol": "BTCUSDT", "side": "BUY", "realized_pnl": 0, "fee": "0.01", "commissionAsset": "BTC"},
+            {"symbol": "BTCUSDT", "side": "SELL", "realized_pnl": 10, "realized_pnl_asset": "USDT",
+             "fee": 1, "commissionAsset": "USDT"},
+        ]}
+        result = analysis.analyze_fills(payload)
+        self.assertIsNone(result["net_realized_after_fees"])
+        self.assertEqual(result["fees_by_asset"], {"BTC": 0.01, "USDT": 1})
+        self.assertEqual((result["realized_pnl"], result["realized_pnl_asset"]), (10, "USDT"))
+        self.assertIsNone(result["fees"])
+        self.assertIsNone(result["net_realized_after_fees"])
+        self.assertTrue(result["partial"])
+
+    def test_replay_keeps_trade_net_but_does_not_add_unlike_bills_or_stale_profile_total(self) -> None:
+        p = {"market": "futures", "amount_asset": "USDT", "fills": [
+            {"symbol": "BTCUSDT", "side": "BUY", "position_side": "long",
+             "quantity": 1, "realized_pnl": 0, "fee": 0, "time": 1710000000000},
+            {"symbol": "BTCUSDT", "side": "SELL", "position_side": "long",
+             "quantity": 1, "realized_pnl": 10, "fee": 1, "time": 1710000060000},
+        ], "bills": [{"type": "position_funding", "amount": 1, "asset": "BTC"}]}
+        replay = analysis.analyze_replay(p)
+        self.assertIsNone(replay["metrics"]["net_pnl"])
+        self.assertEqual(replay["metrics"]["episode_net_pnl"], 9)
+        self.assertEqual(replay["metrics"]["bill_adjustments_by_asset"], {"BTC": 1})
+        self.assertIsNone(replay["metrics"]["net_pnl"])
+        self.assertTrue(replay["partial"])
+        profile = analysis.analyze_profile({**p, "metrics": {"net_pnl": 9000},
+                                            "replay_analysis": {"metrics": {"net_pnl": 8000}}})
+        self.assertIsNone(profile["metrics"]["net_pnl"])
+
+    def test_amount_without_asset_is_unknown_but_zero_fee_needs_no_conversion(self) -> None:
+        base = {"realized_pnl": 7, "realized_pnl_asset": "USDT"}
+        unknown = analysis.analyze_fills({"fills": [{**base, "fee": 1}]})
+        self.assertIsNone(unknown["net_realized_after_fees"])
+        self.assertTrue(unknown["partial"])
+        known = analysis.analyze_fills({"fills": [{**base, "fee": 0}]})
+        self.assertEqual((known["net_realized_after_fees"], known["net_pnl_asset"]), (7, "USDT"))
+
+    def test_sub_satoshi_fee_still_blocks_cross_asset_subtraction(self) -> None:
+        payload = {"fills": [{"realized_pnl": "10", "realized_pnl_asset": "USDT",
+                              "fee": "0.000000004", "commissionAsset": "BTC", "isMaker": False}]}
+        result = analysis.analyze_fills(payload)
+        self.assertIsNone(result["net_realized_after_fees"])
+        self.assertEqual(result["fees_by_asset"], {"BTC": 0.000000004})
+        self.assertIs(result["fills"][0]["is_maker"], False)
+
+    def test_cached_profile_amount_does_not_borrow_asset_from_another_amount(self) -> None:
+        result = analysis.analyze_profile({
+            "metrics": {"net_pnl": 777, "avg_win": 8, "profit_factor": 2},
+            "replay_analysis": {"metrics": {"net_pnl": 9, "net_pnl_asset": "USDT"}},
+        })
+        self.assertEqual((result["metrics"]["net_pnl"], result["metrics"]["net_pnl_asset"]), (9, "USDT"))
+        self.assertIsNone(result["metrics"]["avg_win"])
+        self.assertIsNone(result["metrics"]["profit_factor"])
+        self.assertTrue(result["partial"])
+
+    def test_cached_profile_rejects_net_with_unverified_component_assets(self) -> None:
+        common = {"episode_net_pnl": 7, "episode_net_pnl_asset": "USDT", "bill_adjustment_total": 1}
+        for metrics in (
+            {**common, "net_pnl": 8, "net_pnl_asset": "USDT"},
+            {**common, "bill_adjustment_asset": "USDT", "net_pnl": 8, "net_pnl_asset": "BTC"},
+            {**common, "bill_adjustment_total": None, "bill_adjustment_count": 1,
+             "net_pnl": 8, "net_pnl_asset": "USDT"},
+        ):
+            with self.subTest(metrics=metrics):
+                result = analysis.analyze_profile({"metrics": metrics})
+                self.assertIsNone(result["metrics"]["net_pnl"])
+                self.assertTrue(result["partial"])
+
+        result = analysis.analyze_profile({
+            "metrics": common,
+            "replay_analysis": {"metrics": {"net_pnl": 8, "net_pnl_asset": "USDT"}},
+        })
+        self.assertIsNone(result["metrics"]["net_pnl"])
+
+        result = analysis.analyze_profile({
+            "metrics": {"net_pnl": 8, "net_pnl_asset": "USDT"},
+            "replay_analysis": {"metrics": common},
+        })
+        self.assertIsNone(result["metrics"]["net_pnl"])
+
+        known = {**common, "bill_adjustment_asset": "USDT", "net_pnl": 8, "net_pnl_asset": "USDT"}
+        result = analysis.analyze_profile({"metrics": known})
+        self.assertEqual((result["metrics"]["net_pnl"], result["metrics"]["net_pnl_asset"]), (8, "USDT"))
+
+    def test_cached_profile_omits_payoff_labels_without_comparable_amounts(self) -> None:
+        cached_replay = {
+            "metrics": {"profit_factor": 0.4, "average_win": 1, "average_loss": 2},
+            "behavior_tags": ["low_win_large_loss", "take_profit_too_early"],
+        }
+        known_metrics = {"profit_factor": 2, "avg_win": 2, "avg_loss": 1, "episode_net_pnl_asset": "USDT"}
+        for metrics in ({}, known_metrics):
+            with self.subTest(metrics=metrics):
+                result = analysis.analyze_profile({
+                    "closed_trade_count": 20, "metrics": metrics, "replay_analysis": cached_replay,
+                })
+                self.assertTrue(result["partial"])
+                self.assertNotIn("Loss size still dominates payoff quality.", result["weaknesses"])
+                self.assertNotIn("Winning trades are still being clipped too early.", result["weaknesses"])
+
+    def test_cached_profile_recovers_only_missing_payoff_metrics_from_explicit_outcomes(self) -> None:
+        episodes = [
+            {"net_pnl": "2", "net_pnl_asset": "USDT", "net_pnl_complete": True, "holding_minutes": "1"},
+            {"net_pnl": "-1", "net_pnl_asset": "usdt", "net_pnl_complete": True, "holding_minutes": "3"},
+        ]
+        payload = {"replay_analysis": {
+            "trade_episodes": episodes, "partial": True, "degraded_reasons": ["existing_incomplete_replay"],
+        }}
+        result = analysis.analyze_profile(payload)
+        metrics = result["metrics"]
+        self.assertEqual((metrics.get("win_rate"), metrics.get("net_outcome_sample_count")), (0.5, 2))
+        self.assertEqual((metrics.get("profit_factor"), metrics.get("avg_win"), metrics.get("avg_loss")), (2, 2, 1))
+        self.assertEqual(metrics.get("episode_net_pnl_asset"), "USDT")
+        self.assertEqual(metrics["median_hold_ms"], 120000)
+        for total in ("net_pnl", "episode_net_pnl", "episode_net_pnl_by_asset", "bill_adjustment_total", "bill_adjustments_by_asset"):
+            self.assertIsNone(metrics.get(total))
+        self.assertTrue(result["partial"])
+        self.assertIn("existing_incomplete_replay", result["degraded_reasons"])
+
+        explicit = analysis.analyze_profile({**payload, "metrics": {
+            "win_rate": 0.75, "profit_factor": 4, "episode_net_pnl_asset": "USDT",
+        }})["metrics"]
+        self.assertEqual((explicit["win_rate"], explicit["profit_factor"]), (0.75, 4))
+        self.assertIsNone(explicit.get("net_outcome_sample_count"))
+
+    def test_cached_profile_does_not_compare_cross_asset_or_incomplete_outcomes(self) -> None:
+        positive = {"net_pnl": "2", "net_pnl_asset": "USDT", "net_pnl_complete": True}
+        negative = {"net_pnl": "-1", "net_pnl_asset": "USDT", "net_pnl_complete": True}
+        for changed, expected_sign_count in (
+            ({**negative, "net_pnl_asset": "BTC"}, (0.5, 2)),
+            ({**negative, "net_pnl_asset": "UNKNOWN"}, (1, 1)),
+            ({**negative, "net_pnl_asset": None}, (1, 1)),
+            ({**negative, "net_pnl": "Infinity"}, (1, 1)),
+            ({**negative, "net_pnl_complete": False}, (1, 1)),
+        ):
+            with self.subTest(changed=changed):
+                metrics = analysis.analyze_profile({
+                    "amount_asset": "USDT",  # Does not make an unlabelled cached episode trustworthy.
+                    "replay_analysis": {"trade_episodes": [positive, changed]},
+                })["metrics"]
+                self.assertEqual((metrics.get("win_rate"), metrics.get("net_outcome_sample_count")), expected_sign_count)
+                for key in ("profit_factor", "avg_win", "avg_loss", "net_pnl", "bill_adjustment_total"):
+                    self.assertIsNone(metrics.get(key))
+
+    def test_raw_profile_replay_ignores_conflicting_cached_episode_outcomes(self) -> None:
+        fill = {"market": "futures", "position_side": "long", "symbol": "BTCUSDT", "quantity": 1, "fee": 0}
+        metrics = analysis.analyze_profile({
+            "market": "futures", "amount_asset": "USDT",
+            "fills": [dict(fill, side="BUY", realized_pnl=0, time=1710000000000),
+                      dict(fill, side="SELL", realized_pnl=-1, time=1710000060000)],
+            "replay_analysis": {"trade_episodes": [
+                {"net_pnl": "50", "net_pnl_asset": "USDT", "net_pnl_complete": True},
+                {"net_pnl": "-1", "net_pnl_asset": "USDT", "net_pnl_complete": True},
+            ]},
+        })["metrics"]
+        self.assertEqual((metrics["win_rate"], metrics["net_outcome_sample_count"], metrics["profit_factor"]), (0, 1, 0))
+
+    def test_cross_asset_episodes_keep_win_count_but_not_ranking_or_size_escalation(self) -> None:
+        base = {"market": "futures", "position_side": "long", "quantity": 1, "fee": 0}
+        payload = {"market": "futures", "fills": [
+            {**base, "symbol": "BTCUSDT", "side": "buy", "price": 1, "realized_pnl": 0, "time": 1710000000000},
+            {**base, "symbol": "BTCUSDT", "side": "sell", "price": 1, "realized_pnl": -1,
+             "realized_pnl_asset": "USDT", "time": 1710000060000},
+            {**base, "symbol": "ETHBTC", "side": "buy", "price": 2, "realized_pnl": 0, "time": 1710000120000},
+            {**base, "symbol": "ETHBTC", "side": "sell", "price": 2, "realized_pnl": 1,
+             "realized_pnl_asset": "BTC", "time": 1710000180000},
+        ]}
+        result = analysis.review_trades(payload)
+        self.assertEqual(result["metrics"]["win_rate"], 0.5)
+        self.assertEqual(result["metrics"]["net_outcome_sample_count"], 2)
+        self.assertIsNone(result["metrics"]["profit_factor"])
+        self.assertFalse(any("Largest loss" in h or "Best episode" in h for h in result["episode_highlights"]))
+        self.assertNotIn("position_size_escalation", result["pattern_snapshot"]["behavior_tags"])
+
     def test_analyze_fills_aggregates_realized_pnl_and_fees(self) -> None:
         payload = {
+            "amount_asset": "USDT",
             "fills": [
                 {
                     "symbol": "ETHUSDT",
@@ -379,6 +555,24 @@ class FillAnalysisTests(unittest.TestCase):
         self.assertAlmostEqual(result["fees"], 3.4)
         self.assertAlmostEqual(result["net_realized_after_fees"], 24.6)
         self.assertAlmostEqual(result["win_rate"], 0.33333333)
+
+    def test_analyze_fills_reports_turnover_unavailable_without_all_notionals(self) -> None:
+        known = {
+            "symbol": "BTCUSDT", "side": "buy", "quantity": "0.002", "price": "60000",
+            "realized_pnl": 3, "fee": 1, "commission_asset": "USDT", "realized_pnl_asset": "USDT",
+        }
+        unknown = {key: value for key, value in known.items() if key not in {"quantity", "price"}}
+        for fills in ([unknown], [known, unknown]):
+            with self.subTest(fill_count=len(fills)):
+                result = analysis.analyze_fills({"amount_asset": "USDT", "fills": fills})
+                self.assertIsNone(result["turnover"])
+                self.assertTrue(result["partial"])
+                self.assertIn("fills_missing_notional", result["degraded_reasons"])
+                self.assertIn("Turnover: unavailable (missing fill notional)", result["summary_lines"])
+
+        zero = analysis.analyze_fills({"amount_asset": "USDT", "fills": [{**unknown, "notional": "0"}]})
+        self.assertEqual(zero["turnover"], 0.0)
+        self.assertNotIn("fills_missing_notional", zero["degraded_reasons"])
 
     def test_analyze_fills_marks_missing_realized_pnl_and_fee_as_partial(self) -> None:
         payload = {
@@ -582,6 +776,7 @@ class ReplayAnalysisTests(unittest.TestCase):
 
     def test_analyze_replay_reconstructs_trade_episodes_and_metrics(self) -> None:
         payload = {
+            "amount_asset": "USDT",
             "analysis_type": "replay",
             "market": "futures",
             "period": "30d",
@@ -912,6 +1107,7 @@ class ReplayAnalysisTests(unittest.TestCase):
 
     def test_analyze_replay_excludes_partial_episodes_from_payoff_metrics(self) -> None:
         payload = {
+            "amount_asset": "USDT",
             "analysis_type": "replay",
             "market": "futures",
             "period": "30d",
@@ -1071,6 +1267,7 @@ class ReplayAnalysisTests(unittest.TestCase):
 
     def test_analyze_replay_summary_mentions_detected_pattern_without_false_reentry_label(self) -> None:
         payload = {
+            "amount_asset": "USDT",
             "analysis_type": "replay",
             "market": "futures",
             "period": "30d",
@@ -1196,6 +1393,7 @@ class ReplayAnalysisTests(unittest.TestCase):
 
     def test_analyze_replay_skips_size_escalation_when_breakout_resets_the_trade_idea(self) -> None:
         payload = {
+            "amount_asset": "USDT",
             "analysis_type": "replay",
             "market": "futures",
             "period": "30d",
@@ -1226,6 +1424,7 @@ class ReplayAnalysisTests(unittest.TestCase):
 
     def test_analyze_replay_keeps_size_escalation_in_quiet_market(self) -> None:
         payload = {
+            "amount_asset": "USDT",
             "analysis_type": "replay",
             "market": "futures",
             "period": "30d",
@@ -1290,6 +1489,7 @@ class ReplayAnalysisTests(unittest.TestCase):
 
     def test_analyze_replay_requires_post_exit_follow_through_for_take_profit_tag_when_price_context_exists(self) -> None:
         payload = {
+            "amount_asset": "USDT",
             "analysis_type": "replay",
             "market": "futures",
             "period": "30d",
@@ -1498,6 +1698,7 @@ class ReplayAnalysisTests(unittest.TestCase):
 class ProfileAnalysisTests(unittest.TestCase):
     def test_analyze_profile_outputs_persona_strengths_weaknesses_and_warning(self) -> None:
         payload = {
+            "amount_asset": "USDT",
             "analysis_type": "profile",
             "selected_period": "90d",
             "closed_trade_count": 24,
@@ -1567,6 +1768,7 @@ class ProfileAnalysisTests(unittest.TestCase):
 
     def test_analyze_profile_preserves_partial_and_degraded_state(self) -> None:
         payload = {
+            "amount_asset": "USDT",
             "analysis_type": "profile",
             "selected_period": "90d",
             "closed_trade_count": 12,
@@ -1625,6 +1827,7 @@ class ProfileAnalysisTests(unittest.TestCase):
 
     def test_analyze_profile_uses_burst_wording_when_persona_is_low_frequency(self) -> None:
         payload = {
+            "amount_asset": "USDT",
             "analysis_type": "profile",
             "selected_period": "90d",
             "closed_trade_count": 24,
@@ -1674,6 +1877,7 @@ class ProfileAnalysisTests(unittest.TestCase):
 
     def test_analyze_profile_derives_metrics_from_replay_payload_when_metrics_missing(self) -> None:
         payload = {
+            "amount_asset": "USDT",
             "analysis_type": "profile",
             "selected_period": "30d",
             "closed_trade_count": 2,
@@ -1799,6 +2003,7 @@ class ProfileAnalysisTests(unittest.TestCase):
 
     def test_analyze_profile_uses_trade_episode_outcomes_instead_of_partial_exit_fills(self) -> None:
         payload = {
+            "amount_asset": "USDT",
             "analysis_type": "profile",
             "selected_period": "30d",
             "closed_trade_count": 12,
@@ -1942,6 +2147,7 @@ class ProfileAnalysisTests(unittest.TestCase):
 
     def test_analyze_replay_includes_supported_bill_adjustments_in_net_pnl(self) -> None:
         payload = {
+            "amount_asset": "USDT",
             "analysis_type": "replay",
             "market": "futures",
             "orders": [
@@ -2102,6 +2308,32 @@ class OrderRiskAnalysisTests(unittest.TestCase):
             result["next_action_hint"],
             "Review the alerts before continuing with order submission.",
         )
+
+    def test_order_risk_leaves_protection_unknown_when_rate_limit_skipped_queries(self) -> None:
+        payload = {
+            "order_preview": {
+                "market": "futures", "symbol": "BTCUSDT", "side": "BUY", "position_side": "LONG",
+                "order_type": "LIMIT", "quantity": 0.01, "price": 1000,
+            },
+            "account_snapshot": {"equity": 1000, "available_balance": 10},
+            "positions": [],
+            "open_orders": [],
+            "conditional_orders": [],
+            "partial": True,
+        }
+        for reason, skipped in (
+            ("futures_order_history_rate_limited", True),
+            ("futures_market_snapshot_unavailable", False),
+        ):
+            with self.subTest(reason=reason):
+                result = analysis.analyze_order_risk({**payload, "degraded_reasons": [reason]})
+                alerts = {alert["type"] for alert in result["alerts"]}
+                self.assertTrue(result["partial"])
+                self.assertTrue(result["confirmation_required"])
+                self.assertIn("low_free_balance", alerts)
+                self.assertEqual("missing_tp_sl" in alerts, not skipped)
+                self.assertEqual(result["tp_sl_review"] is None, skipped)
+                self.assertEqual("futures_tp_sl_state_unavailable" in result["degraded_reasons"], skipped)
 
     def test_analyze_order_risk_cli_text_includes_preview_confirmation_and_partial_context(self) -> None:
         payload = {
@@ -2580,6 +2812,29 @@ class OrderRiskAnalysisTests(unittest.TestCase):
 
         alert_types = {alert["type"] for alert in result["alerts"]}
         self.assertIn("missing_position_protection", alert_types)
+
+    def test_account_risk_leaves_protection_unknown_when_rate_limit_skipped_queries(self) -> None:
+        payload = {
+            "mode": "account_scan",
+            "market": "futures",
+            "account_snapshot": {"equity": 1000, "available_balance": 10},
+            "positions": [{"symbol": "BTCUSDT", "position_side": "LONG", "quantity": 1, "notional": 100}],
+            "recent_orders": [],
+            "open_orders": [],
+            "conditional_orders": [],
+            "partial": True,
+        }
+        for reason, skipped in (
+            ("futures_order_history_rate_limited", True),
+            ("futures_market_snapshot_unavailable", False),
+        ):
+            with self.subTest(reason=reason):
+                result = analysis.analyze_account_risk({**payload, "degraded_reasons": [reason]})
+                alerts = {alert["type"] for alert in result["alerts"]}
+                self.assertTrue(result["partial"])
+                self.assertIn("low_free_balance", alerts)
+                self.assertEqual("missing_position_protection" in alerts, not skipped)
+                self.assertEqual("futures_tp_sl_state_unavailable" in result["degraded_reasons"], skipped)
 
     def test_analyze_account_risk_skips_concentration_when_total_exposure_is_tiny_vs_equity(self) -> None:
         payload = {

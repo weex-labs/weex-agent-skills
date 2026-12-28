@@ -7,6 +7,7 @@ import argparse
 import json
 import re
 import sys
+from html import unescape
 from pathlib import Path
 from typing import Any, Callable
 
@@ -20,6 +21,19 @@ DEFAULT_TRADER_DEFINITIONS = (
     SKILL_ROOT.parent / "weex-trader-skill" / "references" / "partner-api-definitions.json"
 )
 DEFAULT_TIMEOUT = 30.0
+REQUEST_BODY_LABELS = {"request body", "请求体（request body）"}
+REQUEST_EXAMPLE_LABELS = {"request example", "请求示例"}
+PARAMETER_SECTIONS = {
+    "request parameters": "request",
+    "请求参数": "request",
+    **dict.fromkeys(REQUEST_BODY_LABELS, "request"),
+    **dict.fromkeys(REQUEST_EXAMPLE_LABELS, None),
+    "response": "response",
+    "response parameters": "response",
+    "返回参数": "response",
+    "response example": None,
+    "返回示例": None,
+}
 
 
 def clean_text(value: str) -> str:
@@ -60,20 +74,15 @@ def _canonical_header(value: str) -> str | None:
     return aliases.get(clean_text(value).rstrip("?").lower())
 
 
-def _table_rows(table: Tag, *, request: bool) -> list[dict[str, Any]]:
-    rows = table.find_all("tr")
+def _fields_from_rows(rows: list[list[str]], *, request: bool) -> list[dict[str, Any]]:
     if not rows:
         return []
-    headers = [
-        _canonical_header(cell.get_text(" ", strip=True))
-        for cell in rows[0].find_all(["th", "td"])
-    ]
+    headers = [_canonical_header(value) for value in rows[0]]
     parsed: list[dict[str, Any]] = []
     for row in rows[1:]:
-        cells = row.find_all(["td", "th"])
-        if not cells:
+        if not row:
             continue
-        values = [clean_text(cell.get_text(" ", strip=True)) for cell in cells]
+        values = [clean_text(value) for value in row]
         item: dict[str, str] = {}
         for index, header in enumerate(headers):
             if header is not None:
@@ -91,6 +100,14 @@ def _table_rows(table: Tag, *, request: bool) -> list[dict[str, Any]]:
         output["official_description"] = item.get("description", "")
         parsed.append(output)
     return parsed
+
+
+def _table_rows(table: Tag, *, request: bool) -> list[dict[str, Any]]:
+    rows = [
+        [cell.get_text(" ", strip=True) for cell in row.find_all(["th", "td"])]
+        for row in table.find_all("tr")
+    ]
+    return _fields_from_rows(rows, request=request)
 
 
 def _find_code_example(markdown: Tag, labels: set[str]) -> str:
@@ -118,9 +135,69 @@ def _request_transport(method: str, request_example: str) -> str:
     return "query"
 
 
+def _markdown_cell_text(value: str) -> str:
+    # Match the spacing of the HTML parser's get_text(" ") around inline code.
+    value = re.sub(r"`+([^`]+)`+", r" \1 ", value)
+    value = re.sub(r"\\([\\<>|])", r"\1", value)
+    return clean_text(unescape(value))
+
+
+def _markdown_fields(rows: list[list[str]], *, request: bool) -> list[dict[str, Any]]:
+    if (
+        len(rows) < 3
+        or any(len(row) != len(rows[0]) for row in rows[1:])
+        or any(not re.fullmatch(r":?-+:?", value) for value in rows[1])
+    ):
+        raise ValueError("official Markdown page is missing a complete parameter table")
+    return _fields_from_rows([rows[0], *rows[2:]], request=request)
+
+
+def _parse_official_markdown(document: str) -> dict[str, Any]:
+    title, _, _ = document[2:].partition("\n")
+    endpoint = re.search(
+        r"(?m)^[ \t]*-\s+\*\*(GET|POST|PUT|DELETE)\*\*\s+`+(/(?:api|capi)/[^`\s]+)`+",
+        document,
+    )
+    if endpoint is None:
+        raise ValueError("official page is missing method/path")
+    weight = re.search(r"(?im)^[ \t]*(?:Weight|权重)\s*\(IP\)\s*:\s*(\d+)", document)
+
+    tables: dict[str, list[list[str]]] = {"request": [], "response": []}
+    section: str | None = None
+    example: list[str] = []
+    request_body = False
+    for raw_line in document.splitlines():
+        line = raw_line.strip()
+        marker = re.fullmatch(r"<strong>([^<]+)</strong>", line, re.IGNORECASE)
+        if marker is not None:
+            label = clean_text(marker[1]).rstrip(":：").lower()
+            section = "example" if label in REQUEST_EXAMPLE_LABELS else PARAMETER_SECTIONS.get(label)
+            request_body = request_body or label in REQUEST_BODY_LABELS
+        elif section == "example":
+            example.append(line)
+        elif section in tables and line.startswith("|") and line.endswith("|"):
+            tables[section].append([
+                _markdown_cell_text(cell) for cell in re.split(r"(?<!\\)\|", line[1:-1])
+            ])
+
+    method, path = endpoint.groups()
+    return {
+        "title": clean_text(title),
+        "method": method,
+        "path": path,
+        "weight": int(weight[1]) if weight else None,
+        "request_transport": "body" if request_body else _request_transport(method, "\n".join(example)),
+        "request_fields": _markdown_fields(tables["request"], request=True),
+        "response_fields": _markdown_fields(tables["response"], request=False),
+    }
+
+
 def parse_official_page(html: str, *, language: str) -> dict[str, Any]:
     if language not in {"zh", "en"}:
         raise ValueError("language must be zh or en")
+    document = html.lstrip()
+    if document.startswith("# "):
+        return _parse_official_markdown(document)
     soup = BeautifulSoup(html, "html.parser")
     markdown = soup.select_one("article .theme-doc-markdown.markdown")
     if markdown is None:
@@ -135,24 +212,13 @@ def parse_official_page(html: str, *, language: str) -> dict[str, Any]:
     request_fields: list[dict[str, Any]] = []
     response_fields: list[dict[str, Any]] = []
     section: str | None = None
-    markers = {
-        "request parameters": "request",
-        "请求参数": "request",
-        "request example": None,
-        "请求示例": None,
-        "response": "response",
-        "response parameters": "response",
-        "返回参数": "response",
-        "response example": None,
-        "返回示例": None,
-    }
     for node in markdown.find_all(["p", "table"], recursive=True):
         if node.find_parent("table") is not None:
             continue
         if node.name == "p":
             value = clean_text(node.get_text(" ", strip=True)).rstrip(":：").lower()
-            if value in markers:
-                section = markers[value]
+            if value in PARAMETER_SECTIONS:
+                section = PARAMETER_SECTIONS[value]
             continue
         if section == "request":
             request_fields.extend(_table_rows(node, request=True))
@@ -168,11 +234,19 @@ def parse_official_page(html: str, *, language: str) -> dict[str, Any]:
         "weight": int(weight_match.group(1)) if weight_match else None,
         "request_transport": _request_transport(
             method,
-            _find_code_example(markdown, {"Request example", "请求示例"}),
+            _find_code_example(markdown, REQUEST_EXAMPLE_LABELS),
         ),
         "request_fields": request_fields,
         "response_fields": response_fields,
     }
+
+
+def _official_markdown_url(url: str) -> str:
+    return re.sub(
+        r"^(https://www\.weex\.com/api-doc/(?:zh-CN/)?)partner/(rebate-endpoints/[A-Za-z0-9]+)$",
+        r"\1products/partner/\2.md",
+        url,
+    )
 
 
 def fetch_text(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> str:
@@ -283,7 +357,7 @@ def check_official_contract(
             ("zh", "doc_url", "official_name_zh"),
             ("en", "doc_url_en", "official_name_en"),
         ):
-            url = expected[url_key]
+            url = _official_markdown_url(expected[url_key])
             try:
                 parsed = parse_official_page(fetcher(url), language=language)
             except Exception as exc:

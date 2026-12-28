@@ -1,18 +1,13 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
 import importlib.util
 import json
 import sys
 import unittest
-from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
-from urllib import error
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +47,78 @@ EXPECTED_ENDPOINTS = {
         "/api/v3/agency/getDealData",
     ),
 }
+
+
+def ready_mcp_runtime() -> dict[str, object]:
+    return {
+        "installed": True,
+        "version": "0.3.0",
+        "expected_version": "0.3.0",
+        "package_ok": True,
+        "manifest_ok": True,
+        "runtime_profile": "embedded",
+        "trade_enabled": False,
+        "manifest_version": 2,
+        "tool_contract_version": "2",
+        "manifest_digest": "sha256:" + ("a" * 64),
+        "boundary_manifest_digest": "sha256:" + ("b" * 64),
+        "boundary_contract_digest": "sha256:" + ("c" * 64),
+        "private_read_ready": True,
+        "mutation_ready": False,
+        "runtime_action_required": [],
+        "action_required": None,
+    }
+
+
+def mcp_partner_success(*, settings, endpoint, data=None, status=200):
+    return {
+        "ok": True,
+        "status": status,
+        "rate_limit": {"used": {}, "remaining": {}},
+        "retry": {"automatic": False},
+        "data": {"code": "00000", "data": []} if data is None else data,
+        "endpoint": endpoint.key,
+        "method": endpoint.method,
+        "path": endpoint.path,
+        "weight": endpoint.weight,
+        "operation_class": endpoint.operation_class,
+        "profile": {
+            "resolved_profile_id": settings.profile_id,
+            "name": settings.profile_name,
+        },
+        "api_domain": "partner",
+        "environment": settings.environment,
+        "capability_mode": "read_only_query",
+    }
+
+
+def mcp_partner_error(*, settings, endpoint, category, code, status=None, details=None):
+    return {
+        "ok": False,
+        "status": status,
+        "rate_limit": {"used": {}, "remaining": {}},
+        "retry": {"automatic": False},
+        "error": {
+            "category": category,
+            "http_status": status,
+            "code": code,
+            "message": "Partner request failed.",
+            "details": {} if details is None else details,
+            "recovery_action": "Inspect the Partner failure and retry only when safe.",
+        },
+        "endpoint": endpoint.key,
+        "method": endpoint.method,
+        "path": endpoint.path,
+        "weight": endpoint.weight,
+        "operation_class": endpoint.operation_class,
+        "profile": {
+            "resolved_profile_id": settings.profile_id,
+            "name": settings.profile_name,
+        },
+        "api_domain": "partner",
+        "environment": settings.environment,
+        "capability_mode": "read_only_query",
+    }
 
 EXPECTED_DOC_SUFFIXES = {
     "partner.get-affiliate-uids": "GetAffiliateUIDs",
@@ -208,6 +275,7 @@ class WeexPartnerApiContractTests(unittest.TestCase):
             "runtime": {
                 "host": {"requirements_ready": True, "missing_modules": []},
                 "env_validation": {"ok": True, "issues": []},
+                "mcp": ready_mcp_runtime(),
                 "vault": {
                     "configured": True,
                     "state": "unlocked",
@@ -223,6 +291,7 @@ class WeexPartnerApiContractTests(unittest.TestCase):
         )
 
         self.assertTrue(result["ok"])
+        self.assertEqual(result["runtime"]["mcp"]["runtime_profile"], "embedded")
         self.assertEqual(result["environment"], "partner_test")
         self.assertEqual(
             result["profile"],
@@ -259,6 +328,7 @@ class WeexPartnerApiContractTests(unittest.TestCase):
             "runtime": {
                 "host": {"requirements_ready": True, "missing_modules": []},
                 "env_validation": {"ok": True, "issues": []},
+                "mcp": ready_mcp_runtime(),
                 "vault": {"configured": True, "state": "unlocked", "action_required": None},
             },
         }
@@ -301,6 +371,7 @@ class WeexPartnerApiContractTests(unittest.TestCase):
             "runtime": {
                 "host": {"requirements_ready": False, "missing_modules": ["cryptography"]},
                 "env_validation": {"ok": True, "issues": []},
+                "mcp": ready_mcp_runtime(),
                 "vault": {"configured": True, "state": "unlocked", "action_required": None},
             },
         }
@@ -316,6 +387,63 @@ class WeexPartnerApiContractTests(unittest.TestCase):
         self.assertEqual(result["error"]["category"], "runtime_preflight")
         self.assertEqual(result["profile"], {"requested": "partner-main"})
         self.assertNotIn(synthetic_test_origin, json.dumps(result))
+
+    def test_partner_safe_preflight_fails_closed_when_mcp_runtime_is_not_ready(self) -> None:
+        partner = self.require_partner()
+        synthetic_test_origin = "https://partner-safe-fixture.weex.tech"
+        base_records = {
+            "init": {
+                "profiles": {
+                    "summary": [{
+                        "id": "profile-a",
+                        "name": "partner-main",
+                        "spot_base_url": synthetic_test_origin,
+                        "api_key_hint": "***secret-hint",
+                    }],
+                },
+            },
+            "runtime": {
+                "host": {"requirements_ready": True, "missing_modules": []},
+                "env_validation": {"ok": True, "issues": []},
+                "vault": {"configured": True, "state": "unlocked", "action_required": None},
+            },
+        }
+        not_ready_cases = {
+            "missing": None,
+            "not_installed": {**ready_mcp_runtime(), "installed": False},
+            "package_mismatch": {**ready_mcp_runtime(), "package_ok": False},
+            "manifest_mismatch": {**ready_mcp_runtime(), "manifest_ok": False},
+            "broker_profile": {**ready_mcp_runtime(), "runtime_profile": "broker_server"},
+            "legacy_local_user_profile": {**ready_mcp_runtime(), "runtime_profile": "local_user"},
+            "trade_enabled": {**ready_mcp_runtime(), "trade_enabled": True},
+            "action_required": {
+                **ready_mcp_runtime(),
+                "action_required": "repair_mcp_gateway",
+            },
+        }
+
+        for case, mcp_runtime in not_ready_cases.items():
+            with self.subTest(case=case):
+                records = {
+                    **base_records,
+                    "runtime": dict(base_records["runtime"]),
+                }
+                if mcp_runtime is not None:
+                    records["runtime"]["mcp"] = mcp_runtime
+
+                result = partner.build_partner_preflight_envelope(
+                    records,
+                    profile_ref="partner-main",
+                    environ={},
+                )
+
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["request_sent"])
+                self.assertIsNone(result["environment"])
+                self.assertEqual(result["error"]["category"], "runtime_preflight")
+                self.assertEqual(result["error"]["code"], "private_runtime_not_ready")
+                self.assertEqual(result["profile"], {"requested": "partner-main"})
+                self.assertNotIn(synthetic_test_origin, json.dumps(result))
 
     def test_partner_safe_preflight_reports_missing_profile_without_listing_other_profiles(self) -> None:
         partner = self.require_partner()
@@ -333,6 +461,7 @@ class WeexPartnerApiContractTests(unittest.TestCase):
             "runtime": {
                 "host": {"requirements_ready": True, "missing_modules": []},
                 "env_validation": {"ok": True, "issues": []},
+                "mcp": ready_mcp_runtime(),
                 "vault": {"configured": True, "state": "unlocked", "action_required": None},
             },
         }
@@ -353,6 +482,7 @@ class WeexPartnerApiContractTests(unittest.TestCase):
         base_runtime = {
             "host": {"requirements_ready": True, "missing_modules": []},
             "env_validation": {"ok": True, "issues": []},
+            "mcp": ready_mcp_runtime(),
             "vault": {"configured": True, "state": "unlocked", "action_required": None},
         }
         hidden_hint = "***hidden-hint"
@@ -454,34 +584,7 @@ class WeexPartnerApiContractTests(unittest.TestCase):
                         {env_name: "https://override.example"},
                     )
 
-    def test_test_origin_request_uses_selected_origin_without_changing_signature(self) -> None:
-        partner = self.require_partner()
-        endpoint = partner.load_endpoint_map()["partner.verify-referrals"]
-        common = {
-            "endpoint": endpoint,
-            "api_key": "test-key",
-            "api_secret": "test-secret",
-            "api_passphrase": "test-passphrase",
-            "timestamp_ms": "1784073600000",
-            "query": {"userIds": "10001"},
-            "body": {},
-        }
-        production = partner.prepare_signed_request(**common)
-        testing = partner.prepare_signed_request(
-            **common,
-            base_url="https://unit-test.weex.tech",
-        )
-
-        self.assertTrue(testing["url"].startswith("https://unit-test.weex.tech/"))
-        self.assertEqual(testing["method"], production["method"])
-        self.assertEqual(testing["query"], production["query"])
-        self.assertEqual(testing["body"], production["body"])
-        self.assertEqual(
-            testing["headers"]["ACCESS-SIGN"],
-            production["headers"]["ACCESS-SIGN"],
-        )
-
-    def test_invalid_test_origin_fails_before_credentials_or_transport(self) -> None:
+    def test_invalid_test_origin_fails_before_mcp_execution(self) -> None:
         partner = self.require_partner()
         events = []
         result = partner.execute_partner_request(
@@ -496,9 +599,8 @@ class WeexPartnerApiContractTests(unittest.TestCase):
                 name="main",
                 spot_base_url="https://unit-test.weex.tech.evil.example",
             ),
-            credential_loader=lambda _name: events.append("credentials"),
             preflight=lambda **_kwargs: None,
-            opener=lambda *_args, **_kwargs: events.append("open"),
+            mcp_executor=lambda **_kwargs: events.append("mcp"),
             timeout=1.0,
             environ={},
         )
@@ -508,39 +610,18 @@ class WeexPartnerApiContractTests(unittest.TestCase):
         self.assertIsNone(result["environment"])
         self.assertEqual(events, [])
 
-    def test_test_environment_uses_stable_errors_and_redacts_origin_variants(self) -> None:
-        partner = self.require_partner()
-        synthetic_test_origin = "https://unit-test.weex.tech"
-        result = partner.normalize_http_result(
-            status=400,
-            headers={},
-            payload={
-                "code": "-1142",
-                "msg": f"arbitrary upstream message {synthetic_test_origin}",
-                "details": {
-                    "mixed": "HTTPS://UNIT-TEST.WEEX.TECH",
-                    "encoded": "https%3A%2F%2Funit-test.weex.tech",
-                },
-            },
-            environment="partner_test",
-        )
-        rendered = json.dumps(result, ensure_ascii=False)
-
-        self.assertEqual(result["error"]["category"], "validation")
-        self.assertNotIn("arbitrary upstream message", rendered)
-        self.assertNotIn("unit-test.weex.tech", rendered.lower())
-        self.assertEqual(result["error"]["code"], "-1142")
-        self.assertEqual(
-            result["error"]["details"]["field_names"],
-            ["code", "details", "msg"],
-        )
-
     def test_test_environment_transport_error_does_not_expose_selected_origin(self) -> None:
         partner = self.require_partner()
         synthetic_test_origin = "https://unit-test.weex.tech"
 
-        def opener(_prepared, _timeout):
-            raise error.URLError(f"failed to reach {synthetic_test_origin}")
+        def mcp_executor(*, settings, endpoint, **_kwargs):
+            return mcp_partner_error(
+                settings=settings,
+                endpoint=endpoint,
+                category="transport",
+                code="partner_transport_error",
+                details={"reason": "URLError", "origin": synthetic_test_origin},
+            )
 
         result = partner.execute_partner_request(
             {
@@ -549,18 +630,13 @@ class WeexPartnerApiContractTests(unittest.TestCase):
                 "query": {"userIds": "10001"},
                 "body": {},
             },
-            credential_loader=lambda _name: SimpleNamespace(
-                api_key="test-key",
-                api_secret="test-secret",
-                api_passphrase="test-passphrase",
-            ),
             profile_resolver=lambda _ref: SimpleNamespace(
                 profile_id="stable-id",
                 name="main",
                 spot_base_url=synthetic_test_origin,
             ),
             preflight=lambda **_kwargs: None,
-            opener=opener,
+            mcp_executor=mcp_executor,
             timeout=1.0,
             environ={},
         )
@@ -598,72 +674,8 @@ class WeexPartnerApiContractTests(unittest.TestCase):
             with self.subTest(variant=variant):
                 self.assertNotIn(variant.lower(), rendered)
 
-    def test_signature_uses_the_same_doseq_query_string_as_the_url(self) -> None:
+    def test_unknown_or_write_endpoint_is_rejected_before_profile_or_mcp(self) -> None:
         partner = self.require_partner()
-        query = {
-            "userIds": ["10001", "10002"],
-            "startTime": "2026-07-01",
-        }
-        query_string = partner.encode_query(query)
-        self.assertEqual(
-            query_string,
-            "userIds=10001&userIds=10002&startTime=2026-07-01",
-        )
-
-        message = (
-            "1784073600000GET/api/v3/agency/getDealData?"
-            "userIds=10001&userIds=10002&startTime=2026-07-01"
-        )
-        expected = base64.b64encode(
-            hmac.new(b"test-secret", message.encode("utf-8"), hashlib.sha256).digest()
-        ).decode("utf-8")
-        actual = partner.sign_request(
-            secret="test-secret",
-            timestamp_ms="1784073600000",
-            method="GET",
-            path="/api/v3/agency/getDealData",
-            query_string=query_string,
-            body_string="",
-        )
-        self.assertEqual(actual, expected)
-
-    def test_prepare_request_preserves_read_only_post_body(self) -> None:
-        partner = self.require_partner()
-        endpoint = partner.load_endpoint_map()["partner.query-sub-channel-transactions"]
-        prepared = partner.prepare_signed_request(
-            endpoint=endpoint,
-            api_key="test-key",
-            api_secret="test-secret",
-            api_passphrase="test-passphrase",
-            timestamp_ms="1784073600000",
-            query={},
-            body={
-                "productType": "FUTURES",
-                "pageNum": 1,
-                "pageSize": 100,
-            },
-        )
-
-        self.assertEqual(prepared["method"], "POST")
-        self.assertEqual(
-            prepared["url"],
-            "https://api-spot.weex.com/api/v3/rebate/affiliate/querySubChannelTransactions",
-        )
-        self.assertEqual(
-            json.loads(prepared["data"].decode("utf-8"))["productType"],
-            "FUTURES",
-        )
-        self.assertIn("ACCESS-SIGN", prepared["headers"])
-        self.assertNotIn("confirm", prepared)
-
-    def test_unknown_or_write_endpoint_is_rejected_before_credentials_are_loaded(self) -> None:
-        partner = self.require_partner()
-        credential_loader_called = False
-
-        def credential_loader(_profile: str):
-            nonlocal credential_loader_called
-            credential_loader_called = True
-            raise AssertionError("credentials must not be loaded")
 
         with self.assertRaises(partner.PartnerPolicyError):
             partner.execute_partner_request(
@@ -673,28 +685,10 @@ class WeexPartnerApiContractTests(unittest.TestCase):
                     "query": {},
                     "body": {"coin": "USDT"},
                 },
-                credential_loader=credential_loader,
+                profile_resolver=lambda _ref: self.fail("profile must not be resolved"),
                 preflight=lambda **_kwargs: None,
-                opener=lambda *_args, **_kwargs: None,
+                mcp_executor=lambda **_kwargs: self.fail("MCP must not be called"),
             )
-        self.assertFalse(credential_loader_called)
-
-    def test_http_429_is_classified_without_retry_and_keeps_rate_limit_headers(self) -> None:
-        partner = self.require_partner()
-        result = partner.normalize_http_result(
-            status=429,
-            headers={
-                "X-USED-WEIGHT-1M": "1200",
-                "X-REMAINING-WEIGHT-1M": "0",
-            },
-            payload={"code": "-1003", "msg": "Too many requests"},
-        )
-
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["error"]["category"], "rate_limit")
-        self.assertEqual(result["rate_limit"]["used"]["1M"], 1200)
-        self.assertEqual(result["rate_limit"]["remaining"]["1M"], 0)
-        self.assertFalse(result["retry"]["automatic"])
 
     def test_output_sanitizer_redacts_credentials_signatures_and_secret_values(self) -> None:
         partner = self.require_partner()
@@ -736,17 +730,11 @@ class WeexPartnerApiContractTests(unittest.TestCase):
             events.append(f"profile:{profile_ref}")
             return SimpleNamespace(profile_id="stable-id", name="main", spot_base_url="")
 
-        def credential_loader(profile_name):
-            events.append(f"credentials:{profile_name}")
-            return SimpleNamespace(
-                api_key="test-key",
-                api_secret="test-secret",
-                api_passphrase="test-passphrase",
-            )
-
-        def opener(prepared, _timeout):
-            events.append(f"open:{prepared['url']}")
-            return FakeResponse()
+        def mcp_executor(*, settings, endpoint, query, body):
+            events.append(f"mcp:{endpoint.key}")
+            self.assertEqual(query, {"userIds": "10001,10002"})
+            self.assertEqual(body, {})
+            return mcp_partner_success(settings=settings, endpoint=endpoint)
 
         result = partner.execute_partner_request(
             {
@@ -755,32 +743,26 @@ class WeexPartnerApiContractTests(unittest.TestCase):
                 "query": {"userIds": "10001,10002"},
                 "body": {},
             },
-            credential_loader=credential_loader,
             profile_resolver=profile_resolver,
             preflight=preflight,
-            opener=opener,
+            mcp_executor=mcp_executor,
             environ={},
         )
 
         self.assertTrue(result["ok"])
-        self.assertEqual(events[:3], ["preflight", "profile:main", "credentials:main"])
-        self.assertTrue(events[3].startswith("open:https://api-spot.weex.com/"))
+        self.assertEqual(
+            events,
+            ["preflight", "profile:main", "mcp:partner.verify-referrals"],
+        )
         self.assertEqual(result["profile"]["resolved_profile_id"], "stable-id")
 
     def test_execute_uses_30_second_partner_default_timeout(self) -> None:
         partner = self.require_partner()
         observed_timeouts = []
 
-        class FakeResponse:
-            status = 200
-            headers = {}
-
-            def read(self):
-                return b'{"code":"00000","data":[]}'
-
-        def opener(_prepared, timeout):
-            observed_timeouts.append(timeout)
-            return FakeResponse()
+        def mcp_executor(*, settings, endpoint, **_kwargs):
+            observed_timeouts.append(settings.timeout_seconds)
+            return mcp_partner_success(settings=settings, endpoint=endpoint)
 
         result = partner.execute_partner_request(
             {
@@ -789,18 +771,13 @@ class WeexPartnerApiContractTests(unittest.TestCase):
                 "query": {"userIds": "10001"},
                 "body": {},
             },
-            credential_loader=lambda _name: SimpleNamespace(
-                api_key="test-key",
-                api_secret="test-secret",
-                api_passphrase="test-passphrase",
-            ),
             profile_resolver=lambda _ref: SimpleNamespace(
                 profile_id="stable-id",
                 name="main",
                 spot_base_url="",
             ),
             preflight=lambda **_kwargs: None,
-            opener=opener,
+            mcp_executor=mcp_executor,
             environ={},
         )
 
@@ -811,12 +788,9 @@ class WeexPartnerApiContractTests(unittest.TestCase):
         partner = self.require_partner()
         observed_timeouts = []
 
-        class FakeResponse:
-            status = 200
-            headers = {}
-
-            def read(self):
-                return b'{"code":"00000","data":[]}'
+        def mcp_executor(*, settings, endpoint, **_kwargs):
+            observed_timeouts.append(settings.timeout_seconds)
+            return mcp_partner_success(settings=settings, endpoint=endpoint)
 
         result = partner.execute_partner_request(
             {
@@ -825,132 +799,30 @@ class WeexPartnerApiContractTests(unittest.TestCase):
                 "query": {"userIds": "10001"},
                 "body": {},
             },
-            credential_loader=lambda _name: SimpleNamespace(
-                api_key="test-key",
-                api_secret="test-secret",
-                api_passphrase="test-passphrase",
-            ),
             profile_resolver=lambda _ref: SimpleNamespace(
                 profile_id="stable-id",
                 name="main",
                 spot_base_url="",
             ),
             preflight=lambda **_kwargs: None,
-            opener=lambda _prepared, timeout: (
-                observed_timeouts.append(timeout) or FakeResponse()
-            ),
+            mcp_executor=mcp_executor,
             environ={"WEEX_API_TIMEOUT": "12.5"},
         )
 
         self.assertTrue(result["ok"])
         self.assertEqual(observed_timeouts, [12.5])
 
-    def test_http_200_business_error_is_not_treated_as_success(self) -> None:
-        partner = self.require_partner()
-        result = partner.normalize_http_result(
-            status=200,
-            headers={},
-            payload={"code": "-1050", "msg": "Partner permission denied"},
-        )
-
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["error"]["category"], "permission")
-        self.assertEqual(result["error"]["code"], "-1050")
-
-    def test_business_error_hides_unknown_payload_values(self) -> None:
-        partner = self.require_partner()
-        result = partner.normalize_http_result(
-            status=400,
-            headers={},
-            payload={
-                "code": "-1142",
-                "msg": "Parameter is invalid",
-                "undocumented": {"sensitive": "must-not-leak"},
-            },
-        )
-
-        rendered = json.dumps(result, ensure_ascii=False)
-        self.assertNotIn("must-not-leak", rendered)
-        self.assertEqual(result["error"]["message"], "Parameter is invalid")
-        self.assertEqual(
-            result["error"]["details"],
-            {
-                "field_names": ["code", "msg"],
-                "unknown_field_count": 1,
-                "values_hidden": True,
-            },
-        )
-
-    def test_nested_business_codes_are_hidden_and_http_status_still_classifies(self) -> None:
-        partner = self.require_partner()
-
-        for field, value in (
-            ("code", {"secret": "nested-code-sentinel"}),
-            ("code", ["nested-code-sentinel"]),
-            ("errorCode", {"secret": "nested-code-sentinel"}),
-            ("errorCode", ["nested-code-sentinel"]),
-        ):
-            with self.subTest(field=field, value_type=type(value).__name__):
-                result = partner.normalize_http_result(
-                    status=400,
-                    headers={},
-                    payload={field: value, "msg": "Parameter is invalid"},
-                )
-
-                self.assertFalse(result["ok"])
-                self.assertEqual(result["error"]["category"], "validation")
-                self.assertIsNone(result["error"]["code"])
-                self.assertNotIn("nested-code-sentinel", json.dumps(result, ensure_ascii=False))
-
-    def test_production_transport_error_uses_stable_message_and_hides_exception_value(self) -> None:
-        partner = self.require_partner()
-        result = partner.normalize_http_result(
-            status=None,
-            headers={},
-            payload={"message": "transport-exception-sentinel"},
-            environment="partner_production",
-        )
-
-        rendered = json.dumps(result, ensure_ascii=False)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["error"]["category"], "transport")
-        self.assertEqual(result["error"]["message"], "Partner transport failed.")
-        self.assertNotIn("transport-exception-sentinel", rendered)
-        self.assertIn("recovery_action", result["error"])
-        self.assertEqual(
-            result["error"]["details"],
-            {"field_names": ["message"], "values_hidden": True},
-        )
-
-    def test_non_json_success_response_is_a_schema_error(self) -> None:
-        partner = self.require_partner()
-        result = partner.normalize_http_result(
-            status=200,
-            headers={},
-            payload={
-                "code": None,
-                "message": "Partner API returned non-JSON data",
-                "raw_type": "non_json",
-            },
-        )
-
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["error"]["category"], "schema")
-        self.assertEqual(
-            result["error"]["details"]["schema_issue"],
-            "non_json_response",
-        )
-
     def test_non_json_http_error_is_a_schema_error(self) -> None:
         partner = self.require_partner()
 
-        def opener(prepared, _timeout):
-            raise error.HTTPError(
-                prepared["url"],
-                500,
-                "Internal Server Error",
-                {"Content-Type": "text/html"},
-                BytesIO(b"<html>upstream failure</html>"),
+        def mcp_executor(*, settings, endpoint, **_kwargs):
+            return mcp_partner_error(
+                settings=settings,
+                endpoint=endpoint,
+                category="schema",
+                code="partner_response_schema_error",
+                status=500,
+                details={"raw_type": "non_json"},
             )
 
         result = partner.execute_partner_request(
@@ -960,18 +832,13 @@ class WeexPartnerApiContractTests(unittest.TestCase):
                 "query": {"userIds": "10001"},
                 "body": {},
             },
-            credential_loader=lambda _name: SimpleNamespace(
-                api_key="test-key",
-                api_secret="test-secret",
-                api_passphrase="test-passphrase",
-            ),
             profile_resolver=lambda _ref: SimpleNamespace(
                 profile_id="stable-id",
                 name="main",
                 spot_base_url="",
             ),
             preflight=lambda **_kwargs: None,
-            opener=opener,
+            mcp_executor=mcp_executor,
             timeout=1.0,
             environ={},
         )
@@ -1050,6 +917,15 @@ class WeexPartnerApiContractTests(unittest.TestCase):
 
     def test_incomplete_vault_credentials_return_profile_vault_envelope(self) -> None:
         partner = self.require_partner()
+
+        def mcp_executor(*, settings, endpoint, **_kwargs):
+            return mcp_partner_error(
+                settings=settings,
+                endpoint=endpoint,
+                category="profile_vault",
+                code="vault_credentials_unavailable",
+            )
+
         result = partner.execute_partner_request(
             {
                 "endpoint": "partner.verify-referrals",
@@ -1063,7 +939,7 @@ class WeexPartnerApiContractTests(unittest.TestCase):
                 name="main",
                 spot_base_url="",
             ),
-            credential_loader=lambda _name: SimpleNamespace(api_key="test-key"),
+            mcp_executor=mcp_executor,
             timeout=1.0,
             environ={},
         )
@@ -1076,15 +952,15 @@ class WeexPartnerApiContractTests(unittest.TestCase):
         partner = self.require_partner()
         attempts = 0
 
-        def opener(prepared, _timeout):
+        def mcp_executor(*, settings, endpoint, **_kwargs):
             nonlocal attempts
             attempts += 1
-            raise error.HTTPError(
-                prepared["url"],
-                302,
-                "Found",
-                {},
-                None,
+            return mcp_partner_error(
+                settings=settings,
+                endpoint=endpoint,
+                category="redirect",
+                code="partner_redirect_forbidden",
+                status=302,
             )
 
         result = partner.execute_partner_request(
@@ -1094,18 +970,13 @@ class WeexPartnerApiContractTests(unittest.TestCase):
                 "query": {"userIds": "10001"},
                 "body": {},
             },
-            credential_loader=lambda _name: SimpleNamespace(
-                api_key="test-key",
-                api_secret="test-secret",
-                api_passphrase="test-passphrase",
-            ),
             profile_resolver=lambda _ref: SimpleNamespace(
                 profile_id="stable-id",
                 name="main",
                 spot_base_url="",
             ),
             preflight=lambda **_kwargs: None,
-            opener=opener,
+            mcp_executor=mcp_executor,
             environ={},
         )
 
@@ -1114,7 +985,7 @@ class WeexPartnerApiContractTests(unittest.TestCase):
         self.assertEqual(attempts, 1)
         self.assertFalse(result["retry"]["automatic"])
 
-    def test_expected_test_environment_mismatch_stops_before_credentials_are_loaded(self) -> None:
+    def test_expected_test_environment_mismatch_stops_before_mcp_execution(self) -> None:
         partner = self.require_partner()
         result = partner.execute_partner_request(
             {
@@ -1135,9 +1006,8 @@ class WeexPartnerApiContractTests(unittest.TestCase):
                 name="main",
                 spot_base_url="",
             ),
-            credential_loader=lambda _name: self.fail("credentials must not be loaded"),
             preflight=lambda **_kwargs: None,
-            opener=lambda *_args: self.fail("request must not be sent"),
+            mcp_executor=lambda **_kwargs: self.fail("MCP must not be called"),
             timeout=1.0,
             environ={},
         )
@@ -1168,6 +1038,51 @@ class WeexPartnerApiContractTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], "invalid_expected_environment")
         self.assertIsNone(result["environment"])
 
+    def test_continuation_profile_mismatch_stops_before_mcp_execution(self) -> None:
+        partner = self.require_partner()
+        result = partner.execute_partner_request(
+            {
+                "endpoint": "partner.verify-referrals",
+                "profile": "reused-label",
+                "expected_profile_id": "original-id",
+                "expected_environment": "partner_production",
+                "query": {"userIds": "10001"},
+                "body": {},
+            },
+            profile_resolver=lambda _ref: SimpleNamespace(
+                profile_id="different-id", name="reused-label", spot_base_url="",
+            ),
+            preflight=lambda **_kwargs: None,
+            mcp_executor=lambda **_kwargs: self.fail("MCP must not be called for a different profile"),
+            timeout=1.0,
+            environ={},
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "continuation_profile_mismatch")
+        self.assertEqual(result["environment"], "partner_production")
+
+    def test_invalid_expected_account_binding_is_rejected_before_local_preflight(self) -> None:
+        partner = self.require_partner()
+        result = partner.execute_partner_request(
+            {
+                "endpoint": "partner.verify-referrals",
+                "profile": "main",
+                "expected_account_binding": "not-a-binding",
+                "query": {"userIds": "10001"},
+                "body": {},
+            },
+            profile_resolver=lambda _ref: self.fail("profile must not be resolved"),
+            preflight=lambda **_kwargs: self.fail("preflight must not be attempted"),
+            mcp_executor=lambda **_kwargs: self.fail("MCP must not be called"),
+            timeout=1.0,
+            environ={},
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["category"], "local_policy")
+        self.assertEqual(result["error"]["code"], "invalid_expected_account_binding")
+        self.assertIn("page 1", result["error"]["recovery_action"])
+
     def test_non_scalar_expected_environment_is_a_stable_local_policy_error(self) -> None:
         partner = self.require_partner()
         for value in ([], {}):
@@ -1190,43 +1105,6 @@ class WeexPartnerApiContractTests(unittest.TestCase):
                 self.assertEqual(result["error"]["category"], "local_policy")
                 self.assertEqual(result["error"]["code"], "invalid_expected_environment")
 
-    def test_http_200_nested_business_code_is_a_schema_error_without_value_leakage(self) -> None:
-        partner = self.require_partner()
-        for field, value in (
-            ("code", {"secret": "nested-code-sentinel"}),
-            ("code", ["nested-code-sentinel"]),
-            ("errorCode", {"secret": "nested-code-sentinel"}),
-            ("errorCode", ["nested-code-sentinel"]),
-        ):
-            with self.subTest(field=field, value_type=type(value).__name__):
-                result = partner.normalize_http_result(
-                    status=200,
-                    headers={},
-                    payload={field: value, "data": [{"uid": "10001"}]},
-                )
-
-                self.assertFalse(result["ok"])
-                self.assertEqual(result["error"]["category"], "schema")
-                self.assertIsNone(result["error"]["code"])
-                self.assertEqual(
-                    result["error"]["details"]["schema_issue"],
-                    "invalid_business_code_type",
-                )
-                self.assertNotIn("nested-code-sentinel", json.dumps(result, ensure_ascii=False))
-
-    def test_nested_business_code_preserves_http_rate_limit_classification(self) -> None:
-        partner = self.require_partner()
-        result = partner.normalize_http_result(
-            status=429,
-            headers={},
-            payload={"code": {"secret": "nested-code-sentinel"}, "msg": "rate limited"},
-        )
-
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["error"]["category"], "rate_limit")
-        self.assertIsNone(result["error"]["code"])
-        self.assertNotIn("nested-code-sentinel", json.dumps(result, ensure_ascii=False))
-
     def test_falsey_non_object_query_and_body_fail_before_preflight_or_profile(self) -> None:
         partner = self.require_partner()
         base = {
@@ -1248,26 +1126,6 @@ class WeexPartnerApiContractTests(unittest.TestCase):
                     self.assertFalse(result["ok"])
                     self.assertEqual(result["error"]["category"], "local_policy")
                     self.assertEqual(result["error"]["code"], "invalid_request_container")
-
-    def test_error_details_do_not_echo_arbitrary_payload_keys(self) -> None:
-        partner = self.require_partner()
-        result = partner.normalize_http_result(
-            status=400,
-            headers={},
-            payload={
-                "code": "-1142",
-                "msg": "Parameter is invalid",
-                "private-user-sentinel": "private-value-sentinel",
-            },
-        )
-
-        rendered = json.dumps(result, ensure_ascii=False)
-        self.assertFalse(result["ok"])
-        self.assertNotIn("private-user-sentinel", rendered)
-        self.assertNotIn("private-value-sentinel", rendered)
-        self.assertEqual(result["error"]["details"]["field_names"], ["code", "msg"])
-        self.assertEqual(result["error"]["details"]["unknown_field_count"], 1)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -106,6 +106,8 @@ class InstallLocalSkillsTests(unittest.TestCase):
         env.update(
             {
                 "HOME": str(temp_root),
+                "OPENCLAW_HOME": str(temp_root / ".openclaw"),
+                "GIT_ALLOW_PROTOCOL": "file",
                 "PATH": f"{fake_bin}{os.pathsep}{env.get('PATH', '')}",
                 "WEEX_OPENCLAW_REPO_URL": str(source_repo),
                 "WEEX_OPENCLAW_REPO_DIR": str(repo_dir),
@@ -334,6 +336,79 @@ class InstallLocalSkillsTests(unittest.TestCase):
                 occupied.resolve(), (repo_dir / "skills" / "weex-trader-skill").resolve()
             )
             self.assertFalse((old_target / "weex-trader-skill.tmp").exists())
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks are unavailable on this platform")
+    def test_openclaw_pre_swap_failures_keep_existing_checkout_or_clean_first_install(self) -> None:
+        for existing in (False, True):
+            for phase in ("clone", "checkout-validation", "occupied-repo", "repo-backup", "updater-backup"):
+                if not existing and phase in {"repo-backup", "updater-backup"}:
+                    continue
+                with self.subTest(existing=existing, phase=phase), tempfile.TemporaryDirectory() as tempdir:
+                    root = Path(tempdir)
+                    source = root / "source"
+                    source.mkdir()
+                    self.openclaw_source_repo(source)
+                    env, repo, skills, log = self.openclaw_env(root, source)
+                    stable = Path(env["OPENCLAW_HOME"]) / "update-weex-openclaw-skills.sh"
+                    bin_link = Path(env["WEEX_OPENCLAW_BIN_LINK"])
+                    links = [skills / skill for skill in OPENCLAW_SKILLS] + [bin_link]
+
+                    def run_update():
+                        return subprocess.run(
+                            ["bash", str(OPENCLAW_UPDATE_SCRIPT), "--dev"], cwd=REPO_ROOT, env=env,
+                            text=True, capture_output=True, check=False,
+                        )
+
+                    if existing:
+                        first = run_update()
+                        self.assertEqual(first.returncode, 0, first.stderr)
+                    old_commit = None
+                    if existing and phase != "occupied-repo":
+                        old_commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+                    old_links = {path: os.readlink(path) for path in links if path.is_symlink()}
+                    old_updater = stable.read_bytes() if stable.is_file() else None
+                    old_log = log.read_bytes() if log.is_file() else None
+
+                    if phase == "clone":
+                        env["WEEX_OPENCLAW_REPO_URL"] = str(root / "missing-source")
+                    elif phase == "checkout-validation":
+                        (source / "skills" / "weex-monitor-skill" / "SKILL.md").unlink()
+                        self.commit_all(source, "uninstallable candidate")
+                    elif phase == "occupied-repo":
+                        if existing:
+                            shutil.rmtree(repo / ".git")
+                        self.write_file(repo / "keep.txt", "untouched non-checkout\n")
+                    else:
+                        fake_mv = Path(env["PATH"].split(os.pathsep)[0]) / "mv"
+                        failing_source = repo if phase == "repo-backup" else stable
+                        self.write_file(
+                            fake_mv,
+                            '#!/usr/bin/env bash\n'
+                            'if [[ "$1" == "$TEST_REFUSE_BACKUP" ]]; then exit 17; fi\n'
+                            'exec "$TEST_REAL_MV" "$@"\n',
+                        )
+                        fake_mv.chmod(0o755)
+                        env.update(TEST_REFUSE_BACKUP=str(failing_source), TEST_REAL_MV=str(shutil.which("mv")))
+
+                    failed = run_update()
+                    self.assertNotEqual(failed.returncode, 0, failed.stdout)
+                    if phase == "occupied-repo":
+                        self.assertTrue((repo / "keep.txt").is_file())
+                        self.assertEqual((repo / "keep.txt").read_text(encoding="utf-8"), "untouched non-checkout\n")
+                    elif existing:
+                        self.assertTrue(repo.is_dir())
+                        self.assertEqual(
+                            subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip(), old_commit,
+                        )
+                    else:
+                        self.assertFalse(repo.exists())
+                    self.assertEqual({path: os.readlink(path) for path in links if path.is_symlink()}, old_links)
+                    self.assertEqual(stable.read_bytes() if stable.is_file() else None, old_updater)
+                    if phase != "updater-backup":
+                        self.assertEqual(log.read_bytes() if log.is_file() else None, old_log)
+                    self.assertEqual(list(repo.parent.glob(".weex-openclaw-update.*")), [])
+                    self.assertEqual(list(repo.parent.glob("weex-agent-skills.previous.*")), [])
+                    self.assertEqual(list(stable.parent.glob(f"{stable.name}.previous.*")), [])
 
     @unittest.skipUnless(hasattr(os, "symlink"), "symlinks are unavailable on this platform")
     def test_openclaw_check_failure_restores_previous_checkout_and_links(self) -> None:

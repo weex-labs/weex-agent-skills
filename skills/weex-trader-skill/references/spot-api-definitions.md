@@ -244,7 +244,8 @@ NONE
 | `networkList[].depositDust` | `String` | Minimum deposit amount that will be credited. |
 | `networkList[].contractAddress` | `String` | Contract address (if applicable). |
 | `networkList[].contractAddressUrl` | `String` | Explorer URL for the contract. |
-| `networkList[].depositDesc / withdrawDesc` | `String` | Optional status messages when deposits/withdrawals are disabled. |
+| `networkList[].depositDesc` | `String` | Optional status message when deposits are disabled. |
+| `networkList[].withdrawDesc` | `String` | Optional status message when withdrawals are disabled. |
 
 ## spot.config.get_api_trading_symbols — Get Spot API Trading Symbols
 
@@ -683,17 +684,18 @@ NONE
 - Response Container: `array`
 - Permission: `USER_DATA`
 - Weight(IP): `10`
-- Source: https://www.weex.com/api-doc/spot/orderApi/HistoryOrders
+- Source: https://www.weex.com/api-doc/products/spot/orderApi/HistoryOrders
 
 ### Request Parameters
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `symbol` | `String` | `Yes` | Trading pair to query. |
+| `symbol` | `String` | `No` | Trading pair; omit to query all spot pairs for the current API key account. |
+| `orderId` | `Long` | `No` | Filter by order ID. |
 | `startTime` | `Long` | `No` | Start time in milliseconds. |
-| `endTime` | `Long` | `No` | End time in milliseconds. Must be greater than or equal to startTime . |
-| `limit` | `Integer` | `No` | Number of records per page (default 100, maximum 1000). |
-| `page` | `Integer` | `No` | Page index starting from 1 (default 1). |
+| `endTime` | `Long` | `No` | End time (ms). Must be at or after startTime; the interval may not exceed 90 days. |
+| `limit` | `Integer` | `No` | Number of records per request (default 100, maximum 200). |
+| `page` | `Integer` | `No` | Legacy pagination starting from 1; not listed in the current official contract. |
 
 ### Response Parameters
 
@@ -795,17 +797,17 @@ NONE
 - Response Container: `array`
 - Permission: `USER_DATA`
 - Weight(IP): `5`
-- Source: https://www.weex.com/api-doc/spot/orderApi/TransactionDetails
+- Source: https://www.weex.com/api-doc/products/spot/orderApi/TransactionDetails
 
 ### Request Parameters
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `symbol` | `String` | `Yes` | Trading pair. |
+| `symbol` | `String` | `No` | Trading pair; omit to query all spot pairs for the current API key account. |
 | `orderId` | `Long` | `No` | Filter by order ID. |
 | `startTime` | `Long` | `No` | Start time (ms). |
-| `endTime` | `Long` | `No` | End time (ms). Must be ≥ startTime . |
-| `limit` | `Integer` | `No` | Page size (default 100). |
+| `endTime` | `Long` | `No` | End time (ms). Must be at or after startTime; the interval may not exceed 90 days. |
+| `limit` | `Integer` | `No` | Number of records per request (default 100, maximum 200). |
 
 ### Response Parameters
 
@@ -1083,6 +1085,10 @@ NONE
 - Response Container: `object`
 - Weight(IP): `10`
 - Source: https://www.weex.com/api-doc/partner/rebate-endpoints/QuerySubChannelTransactions
+
+The table mirrors the public reference. Trader sends `startTime` and `endTime`
+as `YYYY-MM-DD` strings for the fixed OpenAPI contract, or JSON null for both
+under verified Partner test defaults. Trader does not convert old Unix milliseconds.
 
 ### Request Parameters
 

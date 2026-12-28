@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from decimal import Decimal, InvalidOperation
@@ -561,6 +562,65 @@ def analyze_snapshot(payload: Any) -> dict[str, Any]:
     return _attach_standard_disclaimer(result)
 
 
+def _amount_asset(value: Any) -> str | None:
+    asset = value.strip().upper() if isinstance(value, str) else ""
+    return asset if asset and asset != "UNKNOWN" else None
+
+
+def _default_amount_asset(payload: Any) -> str | None:
+    return _amount_asset(payload.get("amount_asset")) if isinstance(payload, dict) else None
+
+
+def _money_decimal(value: Any) -> Decimal | None:
+    amount = _to_decimal(value)
+    return amount if amount is not None and amount.is_finite() else None
+
+
+def _money_float(amount: Decimal | None) -> float | None:
+    if amount is None:
+        return None
+    number = float(amount)
+    return number if math.isfinite(number) and (number != 0 or amount == 0) else None
+
+
+def _add_amount(totals: dict[str, Decimal], amount: Decimal | None, asset: str | None) -> None:
+    if amount is not None and amount != 0:
+        key = asset or ""
+        totals[key] = totals.get(key, Decimal("0")) + amount
+
+
+def _single_asset_amount(totals: dict[str, Decimal]) -> tuple[Decimal | None, str | None]:
+    if not totals:
+        return Decimal("0"), None
+    if len(totals) != 1 or "" in totals:
+        return None, None
+    asset, amount = next(iter(totals.items()))
+    return amount, asset
+
+
+def _known_amounts(totals: dict[str, Decimal]) -> dict[str, float]:
+    return {asset: value for asset in sorted(totals) if asset and (value := _money_float(totals[asset])) is not None}
+
+
+def _combine_amounts(
+    left: tuple[Decimal | None, str | None],
+    right: tuple[Decimal | None, str | None],
+    *,
+    subtract: bool = False,
+) -> tuple[Decimal | None, str | None]:
+    amount, asset = left
+    other_amount, other_asset = right
+    if amount is None or other_amount is None or (asset and other_asset and asset != other_asset):
+        return None, None
+    return amount - other_amount if subtract else amount + other_amount, asset or other_asset
+
+
+def _money_text(amount: Any, asset: Any) -> str:
+    if amount is None:
+        return "unavailable"
+    return f"{amount} {asset}" if asset else str(amount)
+
+
 def normalize_fill(fill: dict[str, Any]) -> dict[str, Any]:
     quantity = _to_decimal(_pick(fill, "quantity", "qty", "size"))
     price = _to_decimal(_pick(fill, "price", "avg_price", "fill_price"))
@@ -584,10 +644,11 @@ def normalize_fill(fill: dict[str, Any]) -> dict[str, Any]:
         "quantity": _decimal_to_float(abs(quantity) if quantity is not None else None),
         "price": _decimal_to_float(price),
         "notional": _decimal_to_float(notional),
-        "realized_pnl": _decimal_to_float(_to_decimal(_pick(fill, "realized_pnl", "realizedPnl", "pnl", "profit", "closedPnl"))),
-        "fee": _decimal_to_float(_to_decimal(_pick(fill, "fee", "fees", "commission"))),
-        "commission_asset": str(_pick(fill, "commission_asset", "commissionAsset") or ""),
-        "is_maker": _coerce_bool(_pick(fill, "is_maker", "maker")),
+        "realized_pnl": _money_float(_money_decimal(_pick(fill, "realized_pnl", "realizedPnl", "pnl", "profit", "closedPnl"))),
+        "realized_pnl_asset": _amount_asset(_pick(fill, "realized_pnl_asset", "realizedPnlAsset")),
+        "fee": _money_float(_money_decimal(_pick(fill, "fee", "fees", "commission"))),
+        "commission_asset": _amount_asset(_pick(fill, "commission_asset", "commissionAsset")) or "",
+        "is_maker": _coerce_bool(_pick(fill, "is_maker", "isMaker", "maker")),
         "time": _coerce_time(_pick(fill, "time", "tradeTime")),
     }
 
@@ -598,7 +659,8 @@ def normalize_bill(bill: dict[str, Any], *, payload_market: Any = None) -> dict[
         "market": market,
         "symbol": str(_pick(bill, "symbol") or ""),
         "type": str(_pick(bill, "type", "incomeType", "bizType") or "unknown").strip().lower(),
-        "amount": _decimal_to_float(_to_decimal(_pick(bill, "amount", "income", "deltaAmount"))),
+        "amount": _money_float(_money_decimal(_pick(bill, "amount", "income", "deltaAmount"))),
+        "asset": _amount_asset(_pick(bill, "asset", "coinName")),
         "fee": _decimal_to_float(_to_decimal(_pick(bill, "fee", "fillFee", "fees"))),
         "time": _coerce_time(_pick(bill, "time", "cTime")),
     }
@@ -665,27 +727,35 @@ def _classify_bill_adjustment(bill: dict[str, Any]) -> str:
 
 def _summarize_bill_adjustments(payload: Any) -> dict[str, Any]:
     payload_market = payload.get("market") if isinstance(payload, dict) else None
+    default_asset = _default_amount_asset(payload)
     bills = [
         normalize_bill(item, payload_market=payload_market)
         for item in _extract_list(payload, BILL_KEYS)
     ]
-    adjustment_total = Decimal("0")
+    totals: dict[str, Decimal] = {}
     adjustment_count = 0
+    missing_amount = False
     unclassified_types: set[str] = set()
 
     for bill in bills:
-        amount = _to_decimal(bill.get("amount"))
-        if amount is None or amount == 0:
+        amount = _money_decimal(bill.get("amount"))
+        if amount == 0:
             continue
         classification = _classify_bill_adjustment(bill)
         if classification == "include":
-            adjustment_total += amount
             adjustment_count += 1
-        elif classification == "unknown":
+            if amount is None:
+                missing_amount = True
+            else:
+                _add_amount(totals, amount, bill["asset"] or default_asset)
+        elif classification == "unknown" and amount is not None:
             unclassified_types.add(str(bill.get("type") or "unknown"))
 
+    total, asset = (None, None) if missing_amount else _single_asset_amount(totals)
     return {
-        "bill_adjustment_total": _decimal_to_float(adjustment_total),
+        "bill_adjustment_total": _money_float(total),
+        "bill_adjustment_asset": asset,
+        "bill_adjustments_by_asset": _known_amounts(totals),
         "bill_adjustment_count": adjustment_count,
         "unclassified_bill_types": sorted(unclassified_types),
     }
@@ -985,8 +1055,8 @@ def _new_episode(
         "entry_count": 0,
         "exit_count": 0,
         "max_position_notional": Decimal("0"),
-        "realized_pnl": Decimal("0"),
-        "fees": Decimal("0"),
+        "_pnl_by_asset": {},
+        "_fees_by_asset": {},
         "entry_quality_features": {},
         "exit_quality_features": {},
         "behavior_features": {},
@@ -1025,11 +1095,9 @@ def _finalize_episode(episode: dict[str, Any]) -> dict[str, Any]:
     if open_time is not None and close_time is not None and close_time >= open_time:
         holding_minutes = (Decimal(close_time - open_time) / Decimal("60000"))
 
-    realized_pnl = episode["realized_pnl"]
-    fees = episode["fees"]
-    realized_pnl_complete = bool(episode.get("_realized_pnl_complete", True))
-    fee_complete = bool(episode.get("_fee_complete", True))
-    net_pnl_complete = realized_pnl_complete and fee_complete
+    pnl = _single_asset_amount(episode["_pnl_by_asset"]) if episode["_realized_pnl_complete"] else (None, None)
+    fees = _single_asset_amount(episode["_fees_by_asset"]) if episode["_fee_complete"] else (None, None)
+    net_pnl, net_asset = _combine_amounts(pnl, fees, subtract=True)
     is_partial = bool(episode.get("_partial")) or int(episode["entry_count"]) == 0 or int(episode["exit_count"]) == 0
     return {
         "episode_id": episode["episode_id"],
@@ -1047,10 +1115,15 @@ def _finalize_episode(episode: dict[str, Any]) -> dict[str, Any]:
         "entry_count": int(episode["entry_count"]),
         "exit_count": int(episode["exit_count"]),
         "max_position_notional": _decimal_to_float(episode["max_position_notional"]),
-        "realized_pnl": _decimal_to_float(realized_pnl) if realized_pnl_complete else None,
-        "fees": _decimal_to_float(fees) if fee_complete else None,
-        "net_pnl": _decimal_to_float(realized_pnl - fees) if net_pnl_complete else None,
-        "net_pnl_complete": net_pnl_complete,
+        "realized_pnl": _money_float(pnl[0]),
+        "realized_pnl_asset": pnl[1],
+        "realized_pnl_by_asset": _known_amounts(episode["_pnl_by_asset"]),
+        "fees": _money_float(fees[0]),
+        "fee_asset": fees[1],
+        "fees_by_asset": _known_amounts(episode["_fees_by_asset"]),
+        "net_pnl": _money_float(net_pnl),
+        "net_pnl_asset": net_asset,
+        "net_pnl_complete": net_pnl is not None,
         "partial": is_partial,
         "entry_quality_features": dict(episode["entry_quality_features"]),
         "exit_quality_features": dict(episode["exit_quality_features"]),
@@ -1069,6 +1142,7 @@ def _reconstruct_trade_episodes(
     fills: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], bool, list[str]]:
     payload_market = payload.get("market") if isinstance(payload, dict) else None
+    default_asset = _default_amount_asset(payload)
     orders_by_id = {order["order_id"]: order for order in orders if order.get("order_id")}
     active: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
     closed: list[dict[str, Any]] = []
@@ -1101,18 +1175,16 @@ def _reconstruct_trade_episodes(
         notional = _to_decimal(fill.get("notional"))
         if notional is None and quantity and price:
             notional = abs(quantity) * price
-        raw_realized_pnl = _to_decimal(fill.get("realized_pnl"))
-        raw_fee = _to_decimal(fill.get("fee"))
-        realized_pnl = raw_realized_pnl or Decimal("0")
-        fee = raw_fee or Decimal("0")
+        raw_realized_pnl = _money_decimal(fill.get("realized_pnl"))
+        raw_fee = _money_decimal(fill.get("fee"))
 
         if action == "exit" and raw_realized_pnl is None:
             episode["_realized_pnl_complete"] = False
         if raw_fee is None:
             episode["_fee_complete"] = False
 
-        episode["realized_pnl"] += realized_pnl
-        episode["fees"] += fee
+        _add_amount(episode["_pnl_by_asset"], raw_realized_pnl, fill["realized_pnl_asset"] or default_asset)
+        _add_amount(episode["_fees_by_asset"], raw_fee, fill["commission_asset"] or default_asset)
 
         if action == "entry":
             episode["entry_count"] += 1
@@ -1145,55 +1217,59 @@ def _reconstruct_trade_episodes(
     return closed, partial, partial_reasons
 
 
+def _episode_outcomes(
+    episodes: list[dict[str, Any]],
+) -> tuple[list[Decimal], dict[str, Decimal]]:
+    amounts: list[Decimal] = []
+    totals: dict[str, Decimal] = {}
+    for episode in episodes:
+        amount = _money_decimal(episode.get("net_pnl"))
+        if amount is not None:
+            amounts.append(amount)
+            _add_amount(totals, amount, _amount_asset(episode.get("net_pnl_asset")))
+    return amounts, totals
+
+
 def _build_replay_metrics(
     episodes: list[dict[str, Any]],
     *,
     bill_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     bill_summary = dict(bill_summary or {})
-    bill_adjustment_total = _to_decimal(bill_summary.get("bill_adjustment_total")) or Decimal("0")
-    bill_adjustment_count = int(bill_summary.get("bill_adjustment_count") or 0)
-    if not episodes:
-        return {
-            "win_rate": None,
-            "profit_factor": None,
-            "average_holding_minutes": None,
-            "average_win": None,
-            "average_loss": None,
-            "episode_net_pnl": None,
-            "bill_adjustment_total": _decimal_to_float(bill_adjustment_total),
-            "bill_adjustment_count": bill_adjustment_count,
-            "net_pnl": _decimal_to_float(bill_adjustment_total) if bill_adjustment_count else None,
-        }
-
-    outcome_episodes = [
-        item for item in episodes
-        if _to_decimal(item.get("net_pnl")) is not None
+    bill_count = int(bill_summary.get("bill_adjustment_count") or 0)
+    bill_total = _money_decimal(bill_summary.get("bill_adjustment_total")) if bill_count else Decimal("0")
+    bill_asset = _amount_asset(bill_summary.get("bill_adjustment_asset"))
+    amounts, totals = _episode_outcomes(episodes)
+    win_values = [value for value in amounts if value > 0]
+    loss_values = [-value for value in amounts if value < 0]
+    holds = [
+        value for item in episodes if (value := _to_decimal(item.get("holding_minutes"))) is not None
     ]
-    net_pnls = [_to_decimal(item.get("net_pnl")) or Decimal("0") for item in outcome_episodes]
-    wins = [value for value in net_pnls if value > 0]
-    losses = [abs(value) for value in net_pnls if value < 0]
-    holds = [_to_decimal(item.get("holding_minutes")) for item in episodes if _to_decimal(item.get("holding_minutes")) is not None]
-
-    win_rate = Decimal(len(wins)) / Decimal(len(net_pnls)) if net_pnls else None
-    profit_factor = None
-    if losses:
-        profit_factor = _ratio(sum(wins, Decimal("0")), sum(losses, Decimal("0")))
-    average_holding_minutes = sum(holds, Decimal("0")) / Decimal(len(holds)) if holds else None
-    average_win = sum(wins, Decimal("0")) / Decimal(len(wins)) if wins else None
-    average_loss = sum(losses, Decimal("0")) / Decimal(len(losses)) if losses else None
-    episode_net_pnl = sum(net_pnls, Decimal("0")) if net_pnls else None
-
+    episode_total, episode_asset = _single_asset_amount(totals) if episodes and len(amounts) == len(episodes) else (None, None)
+    if episodes:
+        net_amount, net_asset = _combine_amounts((episode_total, episode_asset), (bill_total, bill_asset))
+    else:
+        net_amount, net_asset = (bill_total, bill_asset) if bill_count else (None, None)
+    comparable = episode_total is not None
     return {
-        "win_rate": _decimal_to_float(win_rate),
-        "profit_factor": _decimal_to_float(profit_factor),
-        "average_holding_minutes": _decimal_to_float(average_holding_minutes),
-        "average_win": _decimal_to_float(average_win),
-        "average_loss": _decimal_to_float(average_loss),
-        "episode_net_pnl": _decimal_to_float(episode_net_pnl),
-        "bill_adjustment_total": _decimal_to_float(bill_adjustment_total),
-        "bill_adjustment_count": bill_adjustment_count,
-        "net_pnl": _decimal_to_float(episode_net_pnl + bill_adjustment_total) if episode_net_pnl is not None else None,
+        "win_rate": _decimal_to_float(Decimal(len(win_values)) / Decimal(len(amounts))) if amounts else None,
+        "net_outcome_sample_count": len(amounts),
+        "profit_factor": _decimal_to_float(sum(win_values, Decimal("0")) / sum(loss_values, Decimal("0")))
+        if comparable and loss_values else None,
+        "average_holding_minutes": _decimal_to_float(sum(holds, Decimal("0")) / Decimal(len(holds))) if holds else None,
+        "average_win": _decimal_to_float(sum(win_values, Decimal("0")) / Decimal(len(win_values)))
+        if comparable and win_values else None,
+        "average_loss": _decimal_to_float(sum(loss_values, Decimal("0")) / Decimal(len(loss_values)))
+        if comparable and loss_values else None,
+        "episode_net_pnl": _money_float(episode_total),
+        "episode_net_pnl_asset": episode_asset,
+        "episode_net_pnl_by_asset": _known_amounts(totals),
+        "bill_adjustment_total": _money_float(bill_total),
+        "bill_adjustment_asset": bill_asset,
+        "bill_adjustments_by_asset": bill_summary.get("bill_adjustments_by_asset", {}),
+        "bill_adjustment_count": bill_count,
+        "net_pnl": _money_float(net_amount),
+        "net_pnl_asset": net_asset,
     }
 
 
@@ -1231,55 +1307,77 @@ def _summarize_replay_patterns(tags: list[str]) -> str:
 def analyze_fills(payload: Any) -> dict[str, Any]:
     fills = [normalize_fill(item) for item in _extract_list(payload, FILL_KEYS)]
     status_context = _status_context(payload)
-    realized_pnl = Decimal("0")
-    fees = Decimal("0")
-    turnover = Decimal("0")
+    default_asset = _default_amount_asset(payload)
+    pnl_totals: dict[str, Decimal] = {}
+    fee_totals: dict[str, Decimal] = {}
+    turnover: Decimal | None = Decimal("0")
     buy_volume = Decimal("0")
     sell_volume = Decimal("0")
     pnl_samples = 0
+    fee_samples = 0
     winning_samples = 0
     symbols: set[str] = set()
 
     for fill in fills:
         symbols.add(fill["symbol"])
         quantity = _to_decimal(fill["quantity"]) or Decimal("0")
-        notional = _to_decimal(fill["notional"]) or Decimal("0")
-        pnl = _to_decimal(fill["realized_pnl"])
-        fee_value = _to_decimal(fill["fee"])
+        notional = _to_decimal(fill["notional"])
+        pnl = _money_decimal(fill["realized_pnl"])
+        fee = _money_decimal(fill["fee"])
         if pnl is None:
             status_context["partial"] = True
             _merge_reason_code(status_context["degraded_reasons"], "fills_missing_realized_pnl")
-        if fee_value is None:
+        if fee is None:
             status_context["partial"] = True
             _merge_reason_code(status_context["degraded_reasons"], "fills_missing_fee")
-        fee = fee_value or Decimal("0")
+        else:
+            fee_samples += 1
         side = str(fill["side"])
 
-        turnover += abs(notional)
-        fees += fee
+        if notional is None:
+            turnover = None
+            status_context["partial"] = True
+            _merge_reason_code(status_context["degraded_reasons"], "fills_missing_notional")
+        elif turnover is not None:
+            turnover += abs(notional)
         if side in LONG_SIDES:
             buy_volume += abs(quantity)
         elif side in SHORT_SIDES:
             sell_volume += abs(quantity)
 
+        _add_amount(fee_totals, fee, fill["commission_asset"] or default_asset)
+        _add_amount(pnl_totals, pnl, fill["realized_pnl_asset"] or default_asset)
         if pnl is not None:
-            realized_pnl += pnl
             pnl_samples += 1
             if pnl > 0:
                 winning_samples += 1
 
-    net_after_fees = realized_pnl - fees
-    win_rate = None
-    if pnl_samples:
-        win_rate = Decimal(winning_samples) / Decimal(pnl_samples)
+    pnl = _single_asset_amount(pnl_totals) if pnl_samples == len(fills) else (None, None)
+    fees = _single_asset_amount(fee_totals) if fee_samples == len(fills) else (None, None)
+    net_amount, net_asset = _combine_amounts(pnl, fees, subtract=True)
+    if net_amount is None and (
+        pnl_samples == len(fills) and fee_samples == len(fills)
+        or "" in pnl_totals or "" in fee_totals or len(pnl_totals) > 1 or len(fee_totals) > 1
+    ):
+        status_context["partial"] = True
+        _merge_reason_code(status_context["degraded_reasons"], "fills_monetary_assets_incompatible")
+    win_rate = Decimal(winning_samples) / Decimal(pnl_samples) if pnl_samples else None
 
-    summary_lines = [
-        f"Fills: {len(fills)}",
-        f"Turnover: {round(float(turnover), 4)}",
-        f"Realized PnL after fees: {round(float(net_after_fees), 4)}",
-    ]
+    turnover_summary = (
+        f"Turnover: {round(float(turnover), 4)}" if turnover is not None
+        else "Turnover: unavailable (missing fill notional)"
+    )
+    summary_lines = [f"Fills: {len(fills)}", turnover_summary]
+    if net_amount is not None:
+        summary_lines.append(f"Realized PnL after fees: {_money_text(_money_float(net_amount), net_asset)}")
+    else:
+        summary_lines.append("Realized PnL after fees: unavailable (incomplete or incompatible monetary amounts)")
+    if fee_totals:
+        summary_lines.extend(f"Fees ({asset}): {value}" for asset, value in _known_amounts(fee_totals).items())
     if pnl_samples:
-        summary_lines.append(f"Fill win rate: {round(float(win_rate or Decimal('0')) * 100, 2)}%")
+        summary_lines.append(
+            f"Fill win rate: {round(float(win_rate or Decimal('0')) * 100, 2)}% ({pnl_samples}/{len(fills)} fills)"
+        )
 
     result = _attach_payload_context({
         "fills_count": len(fills),
@@ -1287,10 +1385,16 @@ def analyze_fills(payload: Any) -> dict[str, Any]:
         "buy_volume": _decimal_to_float(buy_volume),
         "sell_volume": _decimal_to_float(sell_volume),
         "turnover": _decimal_to_float(turnover),
-        "realized_pnl": _decimal_to_float(realized_pnl),
-        "fees": _decimal_to_float(fees),
-        "net_realized_after_fees": _decimal_to_float(net_after_fees),
+        "realized_pnl": _money_float(pnl[0]),
+        "realized_pnl_asset": pnl[1],
+        "realized_pnl_by_asset": _known_amounts(pnl_totals),
+        "fees": _money_float(fees[0]),
+        "fee_asset": fees[1],
+        "fees_by_asset": _known_amounts(fee_totals),
+        "net_realized_after_fees": _money_float(net_amount),
+        "net_pnl_asset": net_asset,
         "win_rate": _decimal_to_float(win_rate),
+        "win_rate_sample_count": pnl_samples,
         "fills": fills,
         "summary_lines": summary_lines,
         **status_context,
@@ -1318,10 +1422,20 @@ def analyze_replay(payload: Any) -> dict[str, Any]:
         _merge_reason_code(degraded_reasons, reason)
     if outcome_incomplete:
         _merge_reason_code(degraded_reasons, "replay_episode_pnl_unavailable")
-    if bill_summary.get("unclassified_bill_types"):
+    unclassified_bills = bool(bill_summary.get("unclassified_bill_types"))
+    if unclassified_bills:
         _merge_reason_code(degraded_reasons, "replay_bill_types_unclassified")
     metrics = _build_replay_metrics(complete_episodes, bill_summary=bill_summary)
-    partial = payload_partial or reconstructed_partial or outcome_incomplete
+    if unclassified_bills:
+        metrics["net_pnl"] = None
+        metrics["net_pnl_asset"] = None
+    monetary_incomplete = (
+        (bool(complete_episodes) or metrics["bill_adjustment_count"] > 0 or unclassified_bills)
+        and metrics["net_pnl"] is None
+    )
+    if monetary_incomplete:
+        _merge_reason_code(degraded_reasons, "replay_monetary_amounts_incomplete_or_incompatible")
+    partial = payload_partial or reconstructed_partial or outcome_incomplete or monetary_incomplete
 
     tags: list[str] = []
     evidence: list[str] = []
@@ -1395,7 +1509,12 @@ def analyze_replay(payload: Any) -> dict[str, Any]:
             previous_net = _to_decimal(previous.get("net_pnl")) or Decimal("0")
             previous_size = _to_decimal(previous.get("max_position_notional")) or Decimal("0")
             current_size = _to_decimal(current.get("max_position_notional")) or Decimal("0")
-            if previous_net < 0 and previous_size > 0 and current_size >= previous_size * Decimal("1.25"):
+            if (
+                previous["market"] == current["market"]
+                and previous["symbol"] == current["symbol"]
+                and previous_net < 0 and previous_size > 0
+                and current_size >= previous_size * Decimal("1.25")
+            ):
                 directional_reset = _has_meaningful_directional_reset(
                     previous,
                     current,
@@ -1511,7 +1630,9 @@ def analyze_replay(payload: Any) -> dict[str, Any]:
         evidence.append("Some closed episodes were missing realized PnL or fee context, so payoff metrics were skipped.")
         advice.append("Treat payoff-based replay conclusions as incomplete until episode outcome fields are available.")
 
-    if partial:
+    if monetary_incomplete:
+        evidence.append("Net PnL is unavailable when amounts are missing or use incompatible assets.")
+    if payload_partial or reconstructed_partial:
         evidence.append("Some replay legs were still open or lacked enough context to form a closed episode.")
         advice.append("Treat the replay as partial until more closed episodes are available.")
 
@@ -1568,27 +1689,22 @@ def _build_episode_highlights(episodes: list[dict[str, Any]]) -> list[str]:
     def episode_target(episode: dict[str, Any]) -> str:
         return _episode_target_with_status(episode)
 
-    worst_episode = min(
-        episodes,
-        key=lambda item: _to_decimal(item.get("net_pnl")) or Decimal("0"),
-    )
-    worst_net = _to_decimal(worst_episode.get("net_pnl")) or Decimal("0")
-    if worst_net < 0:
-        add_highlight(
-            worst_episode,
-            f"Largest loss episode: {episode_target(worst_episode)} net {round(float(worst_net), 4)}.",
-        )
+    outcome_episodes = [
+        item for item in episodes if not item.get("partial") and _money_decimal(item.get("net_pnl")) is not None
+    ]
+    _, totals = _episode_outcomes(outcome_episodes)
+    if len(outcome_episodes) == len(episodes) and _single_asset_amount(totals)[0] is not None:
+        worst_episode = min(outcome_episodes, key=lambda item: _money_decimal(item["net_pnl"]))
+        worst_net = _money_decimal(worst_episode["net_pnl"])
+        if worst_net < 0:
+            value = _money_text(round(float(worst_net), 4), worst_episode.get("net_pnl_asset"))
+            add_highlight(worst_episode, f"Largest loss episode: {episode_target(worst_episode)} net {value}.")
 
-    best_episode = max(
-        episodes,
-        key=lambda item: _to_decimal(item.get("net_pnl")) or Decimal("0"),
-    )
-    best_net = _to_decimal(best_episode.get("net_pnl")) or Decimal("0")
-    if best_net > 0:
-        add_highlight(
-            best_episode,
-            f"Best episode: {episode_target(best_episode)} net {round(float(best_net), 4)}.",
-        )
+        best_episode = max(outcome_episodes, key=lambda item: _money_decimal(item["net_pnl"]))
+        best_net = _money_decimal(best_episode["net_pnl"])
+        if best_net > 0:
+            value = _money_text(round(float(best_net), 4), best_episode.get("net_pnl_asset"))
+            add_highlight(best_episode, f"Best episode: {episode_target(best_episode)} net {value}.")
 
     longest_hold_episode = max(
         episodes,
@@ -1635,10 +1751,121 @@ def review_trades(payload: Any) -> dict[str, Any]:
     )
 
 
+_PROFILE_AMOUNT_FIELDS = {
+    "episode_net_pnl_asset": ("episode_net_pnl", "avg_win", "avg_loss", "average_win", "average_loss", "profit_factor"),
+    "bill_adjustment_asset": ("bill_adjustment_total",),
+    "net_pnl_asset": ("net_pnl",),
+}
+
+
+def _profile_cached_amounts(
+    metrics: dict[str, Any],
+    default_asset: str | None,
+    *,
+    reported_metrics: tuple[dict[str, Any], ...] = (),
+) -> tuple[dict[str, Any], bool]:
+    result = dict(metrics)
+    incomplete = False
+    for asset_key, keys in _PROFILE_AMOUNT_FIELDS.items():
+        asset = _amount_asset(result.get(asset_key)) or default_asset
+        for key in keys:
+            if result.get(key) is None:
+                continue
+            amount = _money_decimal(result[key])
+            needs_asset = amount != 0 or key == "profit_factor"
+            if amount is None or (needs_asset and asset is None):
+                result[key] = None
+                incomplete = True
+            elif asset is not None:
+                result[asset_key] = asset
+    if result.get("net_pnl") is not None:
+        component_assets: set[str] = set()
+        unverified_component = False
+        for source in (metrics, *reported_metrics):
+            for key, asset_key, count_key in (
+                ("episode_net_pnl", "episode_net_pnl_asset", "net_outcome_sample_count"),
+                ("bill_adjustment_total", "bill_adjustment_asset", "bill_adjustment_count"),
+            ):
+                raw = source.get(key)
+                if raw is None:
+                    if key in source and (_money_decimal(source.get(count_key)) or Decimal("0")) > 0:
+                        unverified_component = True
+                    continue
+                amount = _money_decimal(raw)
+                asset = _amount_asset(source.get(asset_key)) or default_asset
+                if amount is None or (amount != 0 and asset is None):
+                    unverified_component = True
+                elif amount != 0 and asset is not None:
+                    component_assets.add(asset)
+        net_asset = _amount_asset(result.get("net_pnl_asset"))
+        if (
+            unverified_component
+            or len(component_assets) > 1
+            or (net_asset is not None and component_assets and net_asset not in component_assets)
+        ):
+            result["net_pnl"] = None
+            result["net_pnl_asset"] = None
+            incomplete = True
+    return result, incomplete
+
+
+def _merge_profile_cached_amounts(metrics: dict[str, Any], derived: dict[str, Any]) -> None:
+    for asset_key, keys in _PROFILE_AMOUNT_FIELDS.items():
+        if not any(derived.get(key) is not None for key in keys):
+            continue
+        asset = _amount_asset(derived.get(asset_key))
+        if not any(metrics.get(key) is not None for key in keys):
+            metrics.update({key: derived.get(key) for key in keys if key in derived})
+            if asset is not None:
+                metrics[asset_key] = asset
+        elif asset is not None and asset == _amount_asset(metrics.get(asset_key)):
+            metrics.update({key: derived[key] for key in keys if key in derived and metrics.get(key) is None})
+
+
+def _merge_cached_episode_payoff(metrics: dict[str, Any], episodes: Any) -> None:
+    if not isinstance(episodes, list):
+        return
+    closed = [row for row in episodes if not (isinstance(row, dict) and row.get("partial"))]
+    outcomes: list[tuple[Decimal, str]] = []
+    for row in closed:
+        if not isinstance(row, dict) or row.get("net_pnl_complete", True) is not True:
+            continue
+        raw = row.get("net_pnl")
+        amount = None if isinstance(raw, bool) else _money_decimal(raw)
+        asset = _amount_asset(row.get("net_pnl_asset"))
+        if amount is not None and _money_float(amount) is not None and asset is not None:
+            outcomes.append((amount, asset))
+    if not outcomes:
+        return
+    wins = [amount for amount, _ in outcomes if amount > 0]
+    if metrics.get("win_rate") in (None, "") and metrics.get("net_outcome_sample_count") in (None, ""):
+        metrics["win_rate"] = _decimal_to_float(Decimal(len(wins)) / Decimal(len(outcomes)))
+        metrics["net_outcome_sample_count"] = len(outcomes)
+
+    assets = {asset for _, asset in outcomes}
+    if len(outcomes) != len(closed) or len(assets) != 1:
+        return
+    asset = next(iter(assets))
+    if _amount_asset(metrics.get("episode_net_pnl_asset")) not in (None, asset):
+        return
+    losses = [-amount for amount, _ in outcomes if amount < 0]
+    gross_win = sum(wins, Decimal("0"))
+    gross_loss = sum(losses, Decimal("0"))
+    for keys, value in (
+        (("profit_factor",), _ratio(gross_win, gross_loss)),
+        (("avg_win", "average_win"), _ratio(gross_win, Decimal(len(wins)))),
+        (("avg_loss", "average_loss"), _ratio(gross_loss, Decimal(len(losses)))),
+    ):
+        if _money_float(value) is not None and all(metrics.get(key) in (None, "") for key in keys):
+            metrics[keys[0]] = _decimal_to_float(value)
+            metrics["episode_net_pnl_asset"] = asset
+
+
 def analyze_profile(payload: Any) -> dict[str, Any]:
     metrics = payload.get("metrics") if isinstance(payload, dict) else {}
     if not isinstance(metrics, dict):
         metrics = {}
+    reported_metrics = (metrics,)
     selected_period = str(payload.get("selected_period") or payload.get("period") or "30d")
     closed_trade_count = int(payload.get("closed_trade_count") or 0)
     partial = bool(payload.get("partial")) if isinstance(payload, dict) else False
@@ -1647,8 +1874,21 @@ def analyze_profile(payload: Any) -> dict[str, Any]:
     replay_analysis = payload.get("replay_analysis") if isinstance(payload, dict) else {}
     if not isinstance(replay_analysis, dict):
         replay_analysis = {}
-    if not replay_analysis and isinstance(payload, dict) and (payload.get("orders") or payload.get("fills")):
+    has_replay_rows = any(_extract_list(payload, keys) for keys in (ORDER_KEYS, FILL_KEYS, BILL_KEYS))
+    if has_replay_rows:
         replay_analysis = analyze_replay(payload)
+    else:
+        default_asset = _default_amount_asset(payload)
+        metrics, missing_cached = _profile_cached_amounts(metrics, default_asset)
+        cached_replay_metrics = replay_analysis.get("metrics")
+        if isinstance(cached_replay_metrics, dict):
+            reported_metrics += (cached_replay_metrics,)
+            clean_replay, missing_replay = _profile_cached_amounts(cached_replay_metrics, default_asset)
+            replay_analysis = {**replay_analysis, "metrics": clean_replay}
+            missing_cached = missing_cached or missing_replay
+        if missing_cached:
+            partial = True
+            _merge_reason_code(degraded_reasons, "profile_cached_monetary_amounts_incomplete_or_incompatible")
     partial = partial or bool(replay_analysis.get("partial"))
     for reason in replay_analysis.get("degraded_reasons") or []:
         _merge_reason_code(degraded_reasons, str(reason))
@@ -1656,14 +1896,32 @@ def analyze_profile(payload: Any) -> dict[str, Any]:
         if isinstance(constraint, dict) and constraint not in constraints:
             constraints.append(constraint)
     derived_metrics = _derive_profile_metrics_from_replay_payload(payload, replay_analysis)
-    has_replay_rows = isinstance(payload, dict) and bool(payload.get("orders") or payload.get("fills") or payload.get("bills"))
-    if derived_metrics:
+    if has_replay_rows or derived_metrics:
         metrics = dict(metrics)
+        if has_replay_rows:
+            for key in (
+                "win_rate", "net_outcome_sample_count", "risk_score", "episode_net_pnl_by_asset",
+                "bill_adjustments_by_asset",
+                *(key for asset_key, keys in _PROFILE_AMOUNT_FIELDS.items() for key in (asset_key, *keys)),
+            ):
+                if key in metrics or key in derived_metrics or key in {"net_pnl", "net_pnl_asset"}:
+                    metrics[key] = derived_metrics.get(key)
+        else:
+            _merge_profile_cached_amounts(metrics, derived_metrics)
+            if metrics.get("win_rate") is not None and metrics.get("net_outcome_sample_count") is None:
+                derived_metrics.pop("net_outcome_sample_count", None)
+        monetary_keys = {key for asset_key, keys in _PROFILE_AMOUNT_FIELDS.items() for key in (asset_key, *keys)}
         for key, value in derived_metrics.items():
-            if has_replay_rows:
+            if has_replay_rows or (key not in monetary_keys and metrics.get(key) in (None, "")):
                 metrics[key] = value
-            elif metrics.get(key) in (None, ""):
-                metrics[key] = value
+    if not has_replay_rows:
+        _merge_cached_episode_payoff(metrics, replay_analysis.get("trade_episodes"))
+        metrics, merged_incomplete = _profile_cached_amounts(
+            metrics, _default_amount_asset(payload), reported_metrics=reported_metrics,
+        )
+        if merged_incomplete:
+            partial = True
+            _merge_reason_code(degraded_reasons, "profile_cached_monetary_amounts_incomplete_or_incompatible")
     replay_tags = list(replay_analysis.get("behavior_tags") or [])
     sample_quality = str(payload.get("sample_quality") or ("full" if closed_trade_count >= 20 else "limited" if closed_trade_count >= 10 else "minimal"))
 
@@ -1672,6 +1930,13 @@ def analyze_profile(payload: Any) -> dict[str, Any]:
     risk_score = _to_decimal(metrics.get("risk_score"))
     win_rate = _to_decimal(metrics.get("win_rate"))
     profit_factor = _to_decimal(metrics.get("profit_factor"))
+    tag_metrics = replay_analysis.get("metrics")
+    comparable_averages = (
+        isinstance(tag_metrics, dict)
+        and _amount_asset(tag_metrics.get("episode_net_pnl_asset")) is not None
+        and _money_decimal(_pick(tag_metrics, "avg_win", "average_win")) is not None
+        and _money_decimal(_pick(tag_metrics, "avg_loss", "average_loss")) is not None
+    )
 
     holding_style = "short_term" if median_hold_ms is not None and median_hold_ms < EIGHT_HOURS_MS else "trend" if median_hold_ms is not None else None
     frequency_style = "high_frequency" if active_day_trade_average is not None and active_day_trade_average >= Decimal("5") else "low_frequency" if active_day_trade_average is not None else None
@@ -1694,11 +1959,14 @@ def analyze_profile(payload: Any) -> dict[str, Any]:
         else:
             weaknesses.append("High trading frequency is dragging down selectivity.")
     if (
-        any(tag in replay_tags for tag in ("losses_outsize_wins", "low_win_large_loss", "poor_risk_reward"))
-        or (profit_factor is not None and profit_factor < Decimal("1"))
+        (profit_factor is not None and profit_factor < Decimal("1"))
+        or (
+            (has_replay_rows or comparable_averages)
+            and any(tag in replay_tags for tag in ("losses_outsize_wins", "low_win_large_loss", "poor_risk_reward"))
+        )
     ):
         weaknesses.append("Loss size still dominates payoff quality.")
-    if "take_profit_too_early" in replay_tags:
+    if "take_profit_too_early" in replay_tags and (has_replay_rows or comparable_averages):
         weaknesses.append("Winning trades are still being clipped too early.")
     if not strengths:
         if partial:
@@ -1764,53 +2032,18 @@ def _derive_profile_metrics_from_replay_payload(
         if isinstance(item, dict) and not bool(item.get("partial"))
     ]
     fills = [normalize_fill(item) for item in _extract_list(payload, FILL_KEYS)]
-    bill_summary = _summarize_bill_adjustments(payload)
-
-    derived: dict[str, Any] = {}
-
-    episode_net_pnls = [
-        _to_decimal(episode.get("net_pnl"))
-        for episode in trade_episodes
-        if _to_decimal(episode.get("net_pnl")) is not None
-    ]
-    wins = [value for value in episode_net_pnls if value is not None and value > 0]
-    losses = [abs(value) for value in episode_net_pnls if value is not None and value < 0]
-    if episode_net_pnls:
-        derived["win_rate"] = _decimal_to_float(Decimal(len(wins)) / Decimal(len(episode_net_pnls)))
-    elif replay_metrics.get("win_rate") is not None:
-        derived["win_rate"] = replay_metrics["win_rate"]
-
-    if losses:
-        derived["profit_factor"] = _decimal_to_float(sum(wins, Decimal("0")) / sum(losses, Decimal("0")))
-    elif replay_metrics.get("profit_factor") is not None:
-        derived["profit_factor"] = replay_metrics["profit_factor"]
-
-    if wins:
-        derived["avg_win"] = _decimal_to_float(sum(wins, Decimal("0")) / Decimal(len(wins)))
-    elif replay_metrics.get("average_win") is not None:
-        derived["avg_win"] = replay_metrics["average_win"]
-
-    if losses:
-        derived["avg_loss"] = _decimal_to_float(sum(losses, Decimal("0")) / Decimal(len(losses)))
-    elif replay_metrics.get("average_loss") is not None:
-        derived["avg_loss"] = replay_metrics["average_loss"]
-
-    episode_net_pnl = sum(episode_net_pnls, Decimal("0")) if episode_net_pnls else None
-    if episode_net_pnl is not None:
-        derived["episode_net_pnl"] = _decimal_to_float(episode_net_pnl)
-    elif replay_metrics.get("episode_net_pnl") is not None:
-        derived["episode_net_pnl"] = replay_metrics["episode_net_pnl"]
-
-    bill_adjustment_total = _to_decimal(bill_summary.get("bill_adjustment_total")) or Decimal("0")
-    bill_adjustment_count = int(bill_summary.get("bill_adjustment_count") or 0)
-    if bill_adjustment_count or bill_adjustment_total != 0:
-        derived["bill_adjustment_total"] = _decimal_to_float(bill_adjustment_total)
-        if episode_net_pnl is not None:
-            derived["net_pnl"] = _decimal_to_float(episode_net_pnl + bill_adjustment_total)
-    elif replay_metrics.get("bill_adjustment_total") is not None:
-        derived["bill_adjustment_total"] = replay_metrics["bill_adjustment_total"]
-        if replay_metrics.get("net_pnl") is not None:
-            derived["net_pnl"] = replay_metrics["net_pnl"]
+    derived = {
+        key: replay_metrics.get(upstream)
+        for key, upstream in {
+            "win_rate": "win_rate", "net_outcome_sample_count": "net_outcome_sample_count",
+            "profit_factor": "profit_factor", "avg_win": "average_win", "avg_loss": "average_loss",
+            "episode_net_pnl": "episode_net_pnl", "episode_net_pnl_asset": "episode_net_pnl_asset",
+            "episode_net_pnl_by_asset": "episode_net_pnl_by_asset",
+            "bill_adjustment_total": "bill_adjustment_total", "bill_adjustment_asset": "bill_adjustment_asset",
+            "bill_adjustments_by_asset": "bill_adjustments_by_asset",
+            "net_pnl": "net_pnl", "net_pnl_asset": "net_pnl_asset",
+        }.items()
+    }
 
     holding_samples_ms = [
         _to_decimal(episode.get("holding_minutes")) * Decimal("60000")
@@ -2162,7 +2395,7 @@ def _render_text(result: dict[str, Any]) -> str:
             lines.append("Key Episodes")
             for episode in episodes[:3]:
                 target = _episode_target_with_status(episode)
-                net_pnl = episode.get("net_pnl")
+                net_pnl = _money_text(episode.get("net_pnl"), episode.get("net_pnl_asset"))
                 holding_minutes = episode.get("holding_minutes")
                 lines.append(
                     f"- {target}: net_pnl={net_pnl}, holding={_format_duration_minutes(holding_minutes)}, entries={episode.get('entry_count')}, exits={episode.get('exit_count')}"
@@ -2185,17 +2418,19 @@ def _render_text(result: dict[str, Any]) -> str:
         lines.append("Key Metrics")
         lines.append(f"- Episode Count: {result.get('episode_count', 0)}")
         if metrics.get("win_rate") is not None:
-            lines.append(f"- Win Rate: {round(float(metrics['win_rate']) * 100, 2)}%")
+            rate = round(float(metrics["win_rate"]) * 100, 2)
+            sample_count = metrics.get("net_outcome_sample_count")
+            lines.append(f"- Win Rate: {rate}%" + (f" ({sample_count} episodes)" if sample_count is not None else ""))
         if metrics.get("profit_factor") is not None:
             lines.append(f"- Profit Factor: {round(float(metrics['profit_factor']), 4)}")
         if metrics.get("average_holding_minutes") is not None:
             lines.append(f"- Avg Holding Time: {_format_duration_minutes(metrics['average_holding_minutes'])}")
         if metrics.get("episode_net_pnl") is not None:
-            lines.append(f"- Episode Net PnL: {metrics['episode_net_pnl']}")
+            lines.append(f"- Episode Net PnL: {_money_text(metrics['episode_net_pnl'], metrics.get('episode_net_pnl_asset'))}")
         if metrics.get("bill_adjustment_total") not in (None, 0, 0.0):
-            lines.append(f"- Bill Adjustments: {metrics['bill_adjustment_total']}")
+            lines.append(f"- Bill Adjustments: {_money_text(metrics['bill_adjustment_total'], metrics.get('bill_adjustment_asset'))}")
         if metrics.get("net_pnl") is not None:
-            lines.append(f"- Net PnL: {metrics['net_pnl']}")
+            lines.append(f"- Net PnL: {_money_text(metrics['net_pnl'], metrics.get('net_pnl_asset'))}")
 
         degraded_reasons = list(result.get("degraded_reasons") or [])
         constraints = list(result.get("constraints") or [])
@@ -2228,17 +2463,19 @@ def _render_text(result: dict[str, Any]) -> str:
         lines.append("Key Metrics")
         lines.append(f"- Episode Count: {result.get('episode_count', 0)}")
         if metrics.get("win_rate") is not None:
-            lines.append(f"- Win Rate: {round(float(metrics['win_rate']) * 100, 2)}%")
+            rate = round(float(metrics["win_rate"]) * 100, 2)
+            sample_count = metrics.get("net_outcome_sample_count")
+            lines.append(f"- Win Rate: {rate}%" + (f" ({sample_count} episodes)" if sample_count is not None else ""))
         if metrics.get("profit_factor") is not None:
             lines.append(f"- Profit Factor: {round(float(metrics['profit_factor']), 4)}")
         if metrics.get("average_holding_minutes") is not None:
             lines.append(f"- Avg Holding Time: {_format_duration_minutes(metrics['average_holding_minutes'])}")
         if metrics.get("episode_net_pnl") is not None:
-            lines.append(f"- Episode Net PnL: {metrics['episode_net_pnl']}")
+            lines.append(f"- Episode Net PnL: {_money_text(metrics['episode_net_pnl'], metrics.get('episode_net_pnl_asset'))}")
         if metrics.get("bill_adjustment_total") not in (None, 0, 0.0):
-            lines.append(f"- Bill Adjustments: {metrics['bill_adjustment_total']}")
+            lines.append(f"- Bill Adjustments: {_money_text(metrics['bill_adjustment_total'], metrics.get('bill_adjustment_asset'))}")
         if metrics.get("net_pnl") is not None:
-            lines.append(f"- Net PnL: {metrics['net_pnl']}")
+            lines.append(f"- Net PnL: {_money_text(metrics['net_pnl'], metrics.get('net_pnl_asset'))}")
         degraded_reasons = list(result.get("degraded_reasons") or [])
         constraints = list(result.get("constraints") or [])
         _append_status_sections(
@@ -2315,9 +2552,18 @@ def _render_text(result: dict[str, Any]) -> str:
                 if value is None:
                     continue
                 if key == "win_rate":
-                    lines.append(f"- {label}: {round(float(value) * 100, 2)}%")
+                    rate = round(float(value) * 100, 2)
+                    sample_count = metrics.get("net_outcome_sample_count")
+                    lines.append(f"- {label}: {rate}%" + (f" ({sample_count} episodes)" if sample_count is not None else ""))
                 elif key == "median_hold_ms":
                     lines.append(f"- {label}: {_format_duration_ms(value)}")
+                elif key in {"avg_win", "avg_loss", "episode_net_pnl", "bill_adjustment_total", "net_pnl"}:
+                    asset_key = {
+                        "avg_win": "episode_net_pnl_asset", "avg_loss": "episode_net_pnl_asset",
+                        "episode_net_pnl": "episode_net_pnl_asset", "bill_adjustment_total": "bill_adjustment_asset",
+                        "net_pnl": "net_pnl_asset",
+                    }[key]
+                    lines.append(f"- {label}: {_money_text(value, metrics.get(asset_key))}")
                 else:
                     lines.append(f"- {label}: {value}")
 

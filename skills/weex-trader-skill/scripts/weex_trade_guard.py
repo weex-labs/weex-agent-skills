@@ -6,26 +6,41 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import time
+import uuid
 from contextlib import ExitStack, nullcontext
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import weex_trade_risk_review as analysis
 from weex_auto_trade_amount import ValuationUnavailable, estimate_order_amount
 from weex_auto_trade_state import StateConflictError
+from weex_mcp_gateway import local_account_binding_digest
+from weex_mcp_read_compat import McpReadCompatibilityError
+from weex_url_policy import FUTURES_DEMO_API_ORIGINS
+from weex_mcp_trade_compat import (
+    McpTradeCompatibilityError,
+    McpTradeFacade,
+    _batch_order_preview_summary,
+    _order_preview_summary,
+    _tp_sl_preview_summary,
+)
+from weex_mcp_trade_compat import dynamic_scope_notice as _dynamic_scope_notice
 from weex_order_intent_state import (
-    build_intent,
-    clear_intent,
-    intent_is_expired,
-    load_intent,
-    save_intent,
+    IntentStateError,
+    discard_manual_preview,
+    ensure_manual_intent_slot_available,
+    load_manual_intent,
+    save_unclaimed_intent,
 )
 from weex_profile_language import resolve_language
-from weex_trade_data_aggregator import AggregationInputError, TradeDataAggregator
+from weex_profile_store import ProfileError, resolve_profile
+from weex_trade_data_aggregator import AggregationInputError, TradeDataAggregator, WeexApiFetcher
 
 
 CONFIRMATION_PROMPTS = {
@@ -258,8 +273,10 @@ def _normalized_decimal_text(value: Any) -> str:
 
 def _legacy_replay_legs(
     operation: dict[str, Any], orders: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
     """Rebuild the caller-determinable fields retained before request digests existed."""
+    if operation["kind"] == "TP_SL" and _is_full_position_tp_sl(orders[0]):
+        return None  # A full-position request cannot match a fixed-quantity legacy record.
     legs: list[dict[str, Any]] = []
     for index, order in enumerate(orders):
         kind = operation["kind"]
@@ -398,8 +415,9 @@ def _validate_official_order_semantics(
 
     kind = operation["kind"]
     if kind == "TP_SL":
+        raw_quantity = order.get("quantity")
         try:
-            quantity = Decimal(str(order.get("quantity")))
+            quantity = Decimal(0) if raw_quantity is None else Decimal(str(raw_quantity))
         except (InvalidOperation, TypeError, ValueError):
             return reason("quantity must be numeric")
         if not quantity.is_finite() or quantity < 0:
@@ -443,11 +461,11 @@ def _validate_official_order_semantics(
         if not _positive_decimal_field(order, "price"):
             return reason("limit price is required")
         time_in_force = str(order.get("timeInForce") or "").upper()
-        allowed = {"GTC", "IOC", "FOK"}
-        if operation["module"] == "FUTURES":
-            allowed.add("POST_ONLY")
-        if time_in_force not in allowed:
+        if not time_in_force:
             return reason("timeInForce is required for LIMIT orders")
+        allowed = ["GTC", "IOC", "FOK", "POST_ONLY"]
+        if time_in_force not in allowed:
+            return reason(f"timeInForce must be one of {', '.join(allowed)} for {operation['module']} LIMIT orders")
     return []
 
 
@@ -488,6 +506,34 @@ def _state_operation_lock(state: Any):
     return candidate
 
 
+def _read_existing_auto_submission(
+    *, state: Any, strategy_id: str, authorization_id: str, idempotency_key: str,
+    operation_key: str, orders: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Project a matching durable group without constructing a trading runtime."""
+    operation = resolve_official_auto_trade_operation(operation_key)
+    if (
+        operation is None or not orders or len(orders) > operation["max_legs"]
+        or (operation["kind"] != "BATCH" and len(orders) != 1)
+        or any(not isinstance(order, dict) or set(order) - operation["allowed_order_fields"] for order in orders)
+        or any(_validate_official_order_semantics(operation, order) for order in orders)
+        or not callable(getattr(type(state), "get_submission_group_by_idempotency", None))
+    ):
+        return None
+    group = state.get_submission_group_by_idempotency(
+        strategy_id=strategy_id, authorization_id=authorization_id, idempotency_key=idempotency_key,
+        request_fingerprint=_request_fingerprint(operation_key, orders), legacy_legs=_legacy_replay_legs(operation, orders),
+    )
+    if group is None:
+        return None
+    statuses = {leg["usage_status"] for leg in group["legs"]}
+    status = next(iter(statuses)) if len(statuses) == 1 else "SUBMISSION_GROUP_PARTIAL"
+    return {
+        "ok": status == "ACCEPTED", "status": status, "advisory_alerts": [], "blocking_reasons": [],
+        "legs": group["legs"], "next_action": "INSPECT_EXISTING_USAGE",
+    }
+
+
 def submit_authorized_order(
     *,
     state: Any,
@@ -503,6 +549,7 @@ def submit_authorized_order(
     confirm_live: bool,
     now: Any = None,
     now_ms: int | None = None,
+    _atomic_mcp_submission: bool = False,
 ) -> dict[str, Any]:
     """Run an authorized order while restore and other state operations are excluded."""
     if confirm_live is not True:
@@ -520,6 +567,7 @@ def submit_authorized_order(
             confirm_live=confirm_live,
             now=now,
             now_ms=now_ms,
+            _atomic_mcp_submission=_atomic_mcp_submission,
         )
     stack = ExitStack()
     try:
@@ -549,6 +597,7 @@ def submit_authorized_order(
             confirm_live=confirm_live,
             now=now,
             now_ms=now_ms,
+            _atomic_mcp_submission=_atomic_mcp_submission,
         )
 
 
@@ -567,6 +616,7 @@ def _submit_authorized_order_unlocked(
     confirm_live: bool,
     now: Any = None,
     now_ms: int | None = None,
+    _atomic_mcp_submission: bool = False,
 ) -> dict[str, Any]:
     """Run the deterministic authorized path with injected official-data and REST boundaries."""
     if confirm_live is not True:
@@ -685,54 +735,36 @@ def _submit_authorized_order_unlocked(
             )
 
     request_fingerprint = _request_fingerprint(operation_key, orders)
-    replay_reader = getattr(type(state), "get_submission_group_by_idempotency", None)
-    if callable(replay_reader):
-        try:
-            existing_group = state.get_submission_group_by_idempotency(
-                authorization_id=authorization_id,
-                idempotency_key=idempotency_key,
-                request_fingerprint=request_fingerprint,
-                legacy_legs=_legacy_replay_legs(operation, orders),
-            )
-        except StateConflictError:
-            return _manual_fallback(
-                code="STATE_CONFLICT",
-                blocking_reasons=[
-                    {
-                        "code": "STATE_CONFLICT",
-                        "message": "prior automated-trading submission state is inconsistent",
-                    }
-                ],
-            )
-        except ValueError:
-            return _manual_fallback(
-                code="IDEMPOTENCY_CONFLICT",
-                blocking_reasons=[
-                    {
-                        "code": "IDEMPOTENCY_CONFLICT",
-                        "message": "idempotency key is already bound to a different request",
-                    }
-                ],
-            )
-        if existing_group is not None:
-            existing_statuses = {item["usage_status"] for item in existing_group["legs"]}
-            existing_status = (
-                next(iter(existing_statuses))
-                if len(existing_statuses) == 1
-                else "SUBMISSION_GROUP_PARTIAL"
-            )
-            return {
-                "ok": existing_status == "ACCEPTED",
-                "status": existing_status,
-                "advisory_alerts": [],
-                "blocking_reasons": [],
-                "legs": existing_group["legs"],
-                "next_action": "INSPECT_EXISTING_USAGE",
-            }
+    try:
+        replay = _read_existing_auto_submission(
+            state=state, strategy_id=strategy_id, authorization_id=authorization_id, idempotency_key=idempotency_key,
+            operation_key=operation_key, orders=orders,
+        )
+    except StateConflictError:
+        return _manual_fallback(
+            code="STATE_CONFLICT",
+            blocking_reasons=[{"code": "STATE_CONFLICT", "message": "prior automated-trading submission state is inconsistent"}],
+        )
+    except ValueError:
+        return _manual_fallback(
+            code="IDEMPOTENCY_CONFLICT",
+            blocking_reasons=[{"code": "IDEMPOTENCY_CONFLICT", "message": "idempotency key is already bound to a different request"}],
+        )
+    if replay is not None:
+        return replay
+
+    try:
+        state._precheck_submission_scope(
+            strategy_id=strategy_id, authorization_id=authorization_id,
+            module=operation["module"], symbols=[str(order.get("symbol") or "") for order in orders], now=now,
+        )
+    except (StateConflictError, ValueError) as exc:
+        return _auto_reservation_failed(exc, [])
 
     prepared: list[dict[str, Any]] = []
     advisory_alerts: list[Any] = []
     blocking_reasons: list[dict[str, str]] = []
+    spot_batch_debits: dict[tuple[str, str], tuple[Decimal, Decimal]] = {}
     for index, raw_order in enumerate(orders):
         if operation["kind"] == "CONDITIONAL":
             leg_type = "CONDITIONAL"
@@ -905,6 +937,7 @@ def _submit_authorized_order_unlocked(
                         }
                     )
                     continue
+                debit_asset, debit, balance = quote_asset, estimated_amount_u, available_balance
             elif side == "SELL":
                 snapshot_base_asset = str(
                     account_snapshot.get("base_asset") or ""
@@ -931,6 +964,7 @@ def _submit_authorized_order_unlocked(
                         }
                     )
                     continue
+                debit_asset, debit, balance = base_asset, order_quantity, base_available_quantity
             else:
                 blocking_reasons.append(
                     {
@@ -939,6 +973,22 @@ def _submit_authorized_order_unlocked(
                     }
                 )
                 continue
+            if operation["kind"] == "BATCH":
+                key = (side, debit_asset)
+                used, available = spot_batch_debits.get(key, (Decimal(0), balance))
+                available = min(available, balance)
+                if used + debit > available:
+                    blocking_reasons.append(
+                        {
+                            "code": (
+                                "INSUFFICIENT_AVAILABLE_BALANCE"
+                                if side == "BUY" else "INSUFFICIENT_BASE_ASSET_BALANCE"
+                            ),
+                            "message": "spot available balance is below the combined batch requirement",
+                        }
+                    )
+                    continue
+                spot_batch_debits[key] = (used + debit, available)
         prepared.append(
             {
                 **leg,
@@ -977,88 +1027,104 @@ def _submit_authorized_order_unlocked(
             advisory_alerts=advisory_alerts,
         )
 
-    try:
-        group = state.prepare_submission_group(
-            strategy_id=strategy_id,
-            authorization_id=authorization_id,
-            idempotency_key=idempotency_key,
-            legs=[
-                {
-                    "leg_id": item["leg_id"],
-                    "leg_index": item["leg_index"],
-                    "leg_type": item["leg_type"],
-                    "module": item["module"],
-                    "symbol": str(item["order"].get("symbol") or ""),
-                    "estimated_amount_u": item["valuation"]["estimated_amount_u"],
-                    "valuation_source": item["valuation"]["valuation_source"],
-                    "side": item["record_side"],
-                    "order_type": item["record_order_type"],
-                    "quantity": item["record_quantity"],
-                    "price": item["record_price"],
-                    "advisory_alerts": item["advisory_alerts"],
-                    "risk_rule_version": item["risk_rule_version"],
-                    "risk_input_timestamp": item["risk_input_timestamp"],
-                }
-                for item in prepared
-            ],
-            request_fingerprint=request_fingerprint,
-            now=now,
-        )
-        reservation_results = group["legs"]
-        order_records = group["legs"]
-        for item, order_record in zip(prepared, order_records):
-            raw_order = item["order"]
-            outgoing_order = dict(raw_order)
-            outgoing_order.pop("newClientOrderId", None)
-            outgoing_order.pop("clientAlgoId", None)
-            outgoing_order[item["client_order_field"]] = order_record["client_order_id"]
-            item["order"] = outgoing_order
-            item["usage_id"] = order_record["usage_id"]
-            item["client_order_id"] = order_record["client_order_id"]
-    except StateConflictError:
-        code = "STATE_CONFLICT"
-        return _manual_fallback(
-            code=code,
-            blocking_reasons=[
-                {
-                    "code": code,
-                    "message": "automated-trading authorization state is unavailable or inconsistent",
-                }
-            ],
-            advisory_alerts=advisory_alerts,
-        )
-    except ValueError as exc:
-        code = str(exc) if str(exc).isupper() else "HARD_CHECK_FAILED"
-        return _manual_fallback(
-            code=code,
-            blocking_reasons=[{"code": code, "message": "authorization, scope, or quota check failed"}],
-            advisory_alerts=advisory_alerts,
-        )
-
-    if group["replayed"]:
-        existing_statuses = {item["usage_status"] for item in order_records}
-        existing_status = (
-            next(iter(existing_statuses))
-            if len(existing_statuses) == 1
-            else "SUBMISSION_GROUP_PARTIAL"
-        )
-        return {
-            "ok": True,
-            "status": existing_status,
-            "advisory_alerts": advisory_alerts,
-            "blocking_reasons": [],
-            "legs": order_records,
-            "next_action": "INSPECT_EXISTING_USAGE",
+    reservation_legs = [
+        {
+            "leg_id": item["leg_id"],
+            "leg_index": item["leg_index"],
+            "leg_type": item["leg_type"],
+            "module": item["module"],
+            "symbol": str(item["order"].get("symbol") or ""),
+            "estimated_amount_u": item["valuation"]["estimated_amount_u"],
+            "valuation_source": item["valuation"]["valuation_source"],
+            "side": item["record_side"],
+            "order_type": item["record_order_type"],
+            "quantity": item["record_quantity"],
+            "price": item["record_price"],
+            "advisory_alerts": item["advisory_alerts"],
+            "risk_rule_version": item["risk_rule_version"],
+            "risk_input_timestamp": item["risk_input_timestamp"],
         }
+        for item in prepared
+    ]
+    group = None
+    if _atomic_mcp_submission:
+        group_id = "grp_" + uuid.uuid4().hex
+        client_order_ids = ["wxa_" + uuid.uuid4().hex[:24] for _ in prepared]
+    else:
+        # Explicitly injected submitters own their non-MCP boundary.
+        try:
+            group = state.prepare_submission_group(
+                strategy_id=strategy_id, authorization_id=authorization_id, idempotency_key=idempotency_key,
+                legs=reservation_legs, request_fingerprint=request_fingerprint, now=now,
+            )
+        except (StateConflictError, ValueError) as exc:
+            return _auto_reservation_failed(exc, advisory_alerts)
+        if group["replayed"]:
+            return _auto_group_replay(group, advisory_alerts)
+        client_order_ids = [item["client_order_id"] for item in group["legs"]]
+        for item, reservation in zip(prepared, group["legs"], strict=True):
+            item["usage_id"] = reservation["usage_id"]
+    for item, client_order_id in zip(prepared, client_order_ids, strict=True):
+        outgoing_order = dict(item["order"])
+        outgoing_order.pop("newClientOrderId", None)
+        outgoing_order.pop("clientAlgoId", None)
+        outgoing_order[item["client_order_field"]] = client_order_id
+        item["order"] = outgoing_order
+        item["client_order_id"] = client_order_id
 
+    from weex_mcp_auto_trade import AutoTradeDelegation, AutoTradeDelegationError
+
+    local_prepare_not_sent = False
+    delegation = None
     try:
-        submission_results = submitter(operation_key, prepared)
+        if _atomic_mcp_submission:
+            delegation = AutoTradeDelegation(
+                state=state,
+                authorization_id=authorization_id,
+                strategy_id=strategy_id,
+                submission_group_id=group_id,
+                idempotency_key=idempotency_key,
+                request_fingerprint=request_fingerprint,
+                client_order_ids=client_order_ids,
+                expected_orders=[dict(item["order"]) for item in prepared],
+                reservation_legs=reservation_legs,
+                operation_key=operation_key,
+            )
+        submission_results = submitter(operation_key, prepared, delegation)
         if not isinstance(submission_results, list):
             raise RuntimeError("submission result is not a leg array")
-    except Exception:
-        submission_results = [
-            {"leg_id": item["leg_id"], "status": "REVIEW_REQUIRED"} for item in prepared
-        ]
+    except Exception as exc:
+        local_prepare_not_sent = isinstance(exc, AutoTradeDelegationError) and exc.code == "prepare_not_sent"
+        if _atomic_mcp_submission and (delegation is None or delegation.group is None):
+            if isinstance(exc, (ValueError, StateConflictError)):
+                return _auto_reservation_failed(exc, advisory_alerts)
+            if isinstance(exc, AutoTradeDelegationError):
+                code = exc.code.upper()
+                return _manual_fallback(
+                    code=code, blocking_reasons=[{"code": code, "message": exc.message}], advisory_alerts=advisory_alerts,
+                )
+            raise
+        if local_prepare_not_sent:
+            submission_results = [
+                {
+                    "leg_id": item["leg_id"], "client_order_id": item["client_order_id"],
+                    "status": "RELEASED", "error_code": "not_sent",
+                }
+                for item in prepared
+            ]
+        else:
+            submission_results = [
+                {"leg_id": item["leg_id"], "status": "REVIEW_REQUIRED"} for item in prepared
+            ]
+
+    if _atomic_mcp_submission:
+        if delegation is None or delegation.group is None:
+            raise StateConflictError("MCP submission did not bind a durable execution grant")
+        group = delegation.group
+        if group["replayed"]:
+            return _auto_group_replay(group, advisory_alerts)
+    reservation_results = group["legs"]
+    order_records = group["legs"]
 
     expected_by_leg_id = {item["leg_id"]: item for item in prepared}
     expected_by_client_order_id = {item["client_order_id"]: item for item in prepared}
@@ -1142,6 +1208,7 @@ def _submit_authorized_order_unlocked(
             error_code=(rejection_code_text if outcome == "RELEASED" else None),
             error_message=(rejection_message_text if outcome == "RELEASED" else None),
             now=now,
+            **({"require_unissued": True} if local_prepare_not_sent else {}),
         )
         final_leg = {
             **settled,
@@ -1150,7 +1217,7 @@ def _submit_authorized_order_unlocked(
             "weex_order_id": weex_order_id,
             "estimated_amount_u": item["valuation"]["estimated_amount_u"],
         }
-        if outcome == "RELEASED":
+        if settled["status"] == "RELEASED":
             final_leg["error_code"] = rejection_code_text
             if rejection_message_text is not None:
                 final_leg["error_message"] = rejection_message_text
@@ -1169,12 +1236,48 @@ def _submit_authorized_order_unlocked(
     }
 
 
+def _auto_group_replay(group: dict[str, Any], advisory_alerts: list[Any]) -> dict[str, Any]:
+    order_records = group["legs"]
+    statuses = {item["usage_status"] for item in order_records}
+    return {
+        "ok": True,
+        "status": next(iter(statuses)) if len(statuses) == 1 else "SUBMISSION_GROUP_PARTIAL",
+        "advisory_alerts": advisory_alerts,
+        "blocking_reasons": [],
+        "legs": order_records,
+        "next_action": "INSPECT_EXISTING_USAGE",
+    }
+
+
+_AUTHORIZATION_REFUSAL_MESSAGES = {
+    "AUTHORIZATION_NOT_ACTIVE": "Automated trading authorization is no longer active. Check whether it expired or was revoked.",
+    "SCOPE_MISMATCH": "The trading type or symbol is outside the automated trading authorization scope.",
+    "SINGLE_LIMIT_EXCEEDED": "The order exceeds the authorized per-order limit.",
+    "TOTAL_LIMIT_EXCEEDED": "The order exceeds the remaining total authorized amount.",
+}
+
+
+def _auto_reservation_failed(exc: ValueError | StateConflictError, advisory_alerts: list[Any]) -> dict[str, Any]:
+    if isinstance(exc, StateConflictError):
+        code = "STATE_CONFLICT"
+        message = "automated-trading authorization state is unavailable or inconsistent"
+    else:
+        code = str(exc) if str(exc).isupper() else "HARD_CHECK_FAILED"
+        message = _AUTHORIZATION_REFUSAL_MESSAGES.get(code, "authorization, scope, or quota check failed")
+    return _manual_fallback(
+        code=code, blocking_reasons=[{"code": code, "message": message}], advisory_alerts=advisory_alerts,
+    )
+
+
 def _output_json(payload: dict[str, Any], pretty: bool) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2 if pretty else None))
 
 
-def _output_error(error: str, pretty: bool) -> None:
-    _output_json({"ok": False, "error": error}, pretty)
+def _output_error(error: str, pretty: bool, *, code: str | None = None) -> None:
+    payload = {"ok": False, "error": error}
+    if code is not None:
+        payload["code"] = code
+    _output_json(payload, pretty)
 
 
 def _normalize_trading_mode(raw: Any) -> str:
@@ -1366,7 +1469,58 @@ def _is_full_position_tp_sl(order_preview: dict[str, Any]) -> bool:
         return False
 
 
+def _confirmation_summary_details(
+    preview_context: dict[str, Any] | None, *, tool_name: str, field: str,
+) -> dict[str, Any] | None:
+    mutation = (preview_context or {}).get("mutation_preview")
+    summary = mutation.get("summary") if isinstance(mutation, dict) else None
+    if not isinstance(summary, dict) or summary.get("tool_name") != tool_name:
+        return None
+    details = summary.get(field)
+    return details if isinstance(details, dict) else None
+
+
+def _format_bound_order_terms(terms: dict[str, Any], *, language: str) -> str:
+    zh = language == "zh"
+    parts = []
+    if tif := terms.get("time_in_force"):
+        parts.append(f"有效方式 {tif}" if zh else f"time in force {tif}")
+    for prefix, label in (("tp", "随单止盈" if zh else "attached take-profit"),
+                          ("sl", "随单止损" if zh else "attached stop-loss")):
+        if price := terms.get(f"{prefix}_trigger_price"):
+            mark_price = terms.get(f"{prefix}_working_type") == "MARK_PRICE"
+            source = ("标记价" if mark_price else "合约价") if zh else ("mark price" if mark_price else "contract price")
+            parts.append(f"{label} {source}触发价 {price}" if zh else f"{label} at {price} ({source})")
+    separator = "，" if zh else ", "
+    return separator + separator.join(parts) if parts else ""
+
+
+def _format_zh_bound_batch_orders(orders: list[dict[str, str]]) -> list[str]:
+    lines = []
+    for index, order in enumerate(orders, start=1):
+        order_type = _zh_order_type_label(order.get("order_type"))
+        action = _zh_order_action(order)
+        price = f"，价格 {order['price']}" if "price" in order else ""
+        terms = _format_bound_order_terms(order, language="zh")
+        lines.append(
+            f"{index}. {order['symbol']} {order_type}{action}，数量 {order['quantity']}"
+            f"{price}，委托标识 {order['client_order_id']}{terms}。"
+        )
+    return lines
+
+
 def _format_zh_order_summary(preview_context: dict[str, Any] | None) -> str:
+    tp_sl = _confirmation_summary_details(preview_context, tool_name="trade_place_tp_sl", field="tp_sl")
+    if tp_sl is not None:
+        plan = "止盈" if tp_sl["plan_type"] == "TAKE_PROFIT" else "止损"
+        direction = "多仓" if tp_sl["position_side"] == "LONG" else "空仓"
+        trigger_source = "标记价" if tp_sl["trigger_price_type"] == "MARK_PRICE" else "合约最新价"
+        execution = "市价执行" if tp_sl["execution_mode"] == "MARKET" else f"限价执行，执行价 {tp_sl['execute_price']}"
+        quantity = "全部仓位" if tp_sl["quantity_mode"] == "full_position" else f"指定数量 {tp_sl['quantity']}"
+        return (
+            f"订单：{tp_sl['symbol']} 合约{direction}{plan}，{trigger_source}触发价 {tp_sl['trigger_price']}，"
+            f"{execution}，{quantity}。"
+        )
     order_preview = (preview_context or {}).get("order_preview")
     if not isinstance(order_preview, dict) or not order_preview:
         return "订单：详情请以上方风险预览为准。"
@@ -1380,10 +1534,23 @@ def _format_zh_order_summary(preview_context: dict[str, Any] | None) -> str:
         quantity = _format_value(order_preview.get("quantity") or order_preview.get("size"))
     price = order_preview.get("price")
     price_text = "" if price in (None, "") else f"，价格 {_format_value(price)}"
-    return f"订单：{symbol} {market}，{order_type}{action}，数量 {quantity}{price_text}。"
+    bound = _confirmation_summary_details(preview_context, tool_name="trade_place_order", field="order") or {}
+    terms = _format_bound_order_terms(bound, language="zh")
+    return f"订单：{symbol} {market}，{order_type}{action}，数量 {quantity}{price_text}{terms}。"
 
 
 def _format_en_order_summary(preview_context: dict[str, Any] | None) -> str:
+    tp_sl = _confirmation_summary_details(preview_context, tool_name="trade_place_tp_sl", field="tp_sl")
+    if tp_sl is not None:
+        plan = "take-profit" if tp_sl["plan_type"] == "TAKE_PROFIT" else "stop-loss"
+        direction = tp_sl["position_side"].lower()
+        trigger_source = "mark price" if tp_sl["trigger_price_type"] == "MARK_PRICE" else "contract price"
+        execution = "market execution" if tp_sl["execution_mode"] == "MARKET" else f"limit execution at {tp_sl['execute_price']}"
+        quantity = "full position" if tp_sl["quantity_mode"] == "full_position" else f"exact quantity {tp_sl['quantity']}"
+        return (
+            f"Order: {tp_sl['symbol']} futures {direction} {plan}, {trigger_source} trigger {tp_sl['trigger_price']}, "
+            f"{execution}, {quantity}."
+        )
     order_preview = (preview_context or {}).get("order_preview")
     if not isinstance(order_preview, dict) or not order_preview:
         return "Order: see the risk preview above for details."
@@ -1397,7 +1564,9 @@ def _format_en_order_summary(preview_context: dict[str, Any] | None) -> str:
         quantity = _format_value(order_preview.get("quantity") or order_preview.get("size"), missing="not returned")
     price = order_preview.get("price")
     price_text = "" if price in (None, "") else f", price {_format_value(price, missing='not returned')}"
-    return f"Order: {symbol} {market}, {order_type} {action}, quantity {quantity}{price_text}."
+    bound = _confirmation_summary_details(preview_context, tool_name="trade_place_order", field="order") or {}
+    terms = _format_bound_order_terms(bound, language="en")
+    return f"Order: {symbol} {market}, {order_type} {action}, quantity {quantity}{price_text}{terms}."
 
 
 def _alert_level_is_high(alert: dict[str, Any]) -> bool:
@@ -1412,6 +1581,14 @@ def _alert_reason_zh(alert: dict[str, Any]) -> str:
         return "近期交易频率偏高，请暂停并确认这次入场仍满足交易条件。"
     if alert_type == "high_leverage_or_concentration":
         return "当前杠杆或集中度已经偏高，确认前应降低杠杆、减小仓位或分散风险。"
+    if alert_type == "low_free_balance":
+        return "相对于账户总权益，可用余额偏低。"
+    if alert_type == "order_context_incomplete":
+        return "缺少订单或账户信息，风险评估不完整。"
+    if alert_type == "oversized_position":
+        return "预计订单名义金额相对于可用余额偏高。"
+    if alert_type == "limit_price_too_far":
+        return "限价与当前市价偏离较大。"
     reason = str(alert.get("reason") or alert.get("suggestion") or alert.get("type") or "请先复核上方风险提示。").strip()
     if reason[-1:] not in "。！？.!?":
         reason += "。"
@@ -1438,6 +1615,7 @@ def _alert_label_zh(alert: dict[str, Any]) -> str:
         "high_trade_frequency": "频繁交易",
         "frequent_trading": "频繁交易",
         "high_leverage_or_concentration": "高杠杆或集中度",
+        "order_context_incomplete": "订单风险信息不完整",
         "low_free_balance": "可用余额偏低",
         "oversized_position": "仓位偏大",
         "limit_price_too_far": "限价偏离",
@@ -1512,9 +1690,11 @@ def _build_zh_confirmation_instruction(
         "",
         _format_zh_order_summary(preview_context),
         _format_zh_alert_summary(preview_context),
-        "",
-        confirm_line,
     ]
+    scope_notice = (preview_context or {}).get("dynamic_scope_notice")
+    if scope_notice:
+        lines.append(scope_notice)
+    lines.extend(["", confirm_line])
     switch_text = None
     if include_mode_switch:
         switch_text = _switch_reply_text(environment, language="zh")
@@ -1550,9 +1730,11 @@ def _build_en_confirmation_instruction(
         "",
         _format_en_order_summary(preview_context),
         _format_en_alert_summary(preview_context),
-        "",
-        confirm_line,
     ]
+    scope_notice = (preview_context or {}).get("dynamic_scope_notice")
+    if scope_notice:
+        lines.append(scope_notice)
+    lines.extend(["", confirm_line])
     switch_text = None
     if include_mode_switch:
         switch_text = _switch_reply_text(environment, language="en")
@@ -1652,6 +1834,7 @@ def _normalize_tp_sl_order(raw_order: dict[str, Any]) -> dict[str, str]:
         "triggerPriceType": trigger_price_type,
     }
     quantity = raw_order.get("quantity")
+    decimal_quantity = Decimal(0)
     if quantity is not None and str(quantity).strip() != "":
         quantity_text = str(quantity).strip()
         try:
@@ -1661,24 +1844,41 @@ def _normalize_tp_sl_order(raw_order: dict[str, Any]) -> dict[str, str]:
         if not decimal_quantity.is_finite() or decimal_quantity < 0:
             raise AggregationInputError("quantity must be >= 0")
         normalized["quantity"] = quantity_text
+    try:
+        execute_price = Decimal(normalized["executePrice"])
+    except (InvalidOperation, ValueError) as exc:
+        raise AggregationInputError("executePrice must be numeric") from exc
+    if not execute_price.is_finite() or execute_price < 0:
+        raise AggregationInputError("executePrice must be >= 0")
+    if decimal_quantity == 0 and execute_price > 0:
+        raise AggregationInputError(
+            "Full-position TP/SL requires market execution: omit executePrice or set it to 0. "
+            "For limit execution, specify a positive quantity on a regular account."
+        )
+    for field in ("triggerPrice", "executePrice", "quantity"):
+        if isinstance(raw_order.get(field), float):
+            normalized[field] = format(Decimal(normalized[field]), "f")
     return normalized
 
 
-def _build_contract_client(profile_name: str) -> tuple[Any, Any]:
+def _build_contract_client(
+    profile_name: str, *, explicit_timeout: float | None = None, trading_mode: str = DEFAULT_TRADING_MODE,
+) -> tuple[Any, Any]:
     import weex_contract_api as contract_api
 
     contract_api.refresh_agent_records(command="trade-guard.contract")
     contract_api.ensure_private_runtime_ready(command="trade-guard.contract", auto_setup=True, language=None)
     profile = contract_api.resolve_runtime_profile(requested_profile=profile_name, allow_invalid_default=False)
     contract_api.require_private_profile(profile)
-    env_base_url = os.getenv("WEEX_CONTRACT_API_BASE") or os.getenv("WEEX_API_BASE")
-    base_url = (
-        (profile.contract_base_url if profile else "")
-        or env_base_url
-        or contract_api.DEFAULT_BASE_URL
-    )
+    if trading_mode == "demo":
+        base_url = contract_api.resolve_local_mcp_read_settings(
+            profile=profile, active_product="contract", trading_mode=trading_mode, explicit_timeout=explicit_timeout,
+        ).futures_base_url
+    else:
+        env_base_url = os.getenv("WEEX_CONTRACT_API_BASE") or os.getenv("WEEX_API_BASE")
+        base_url = (profile.contract_base_url if profile else "") or env_base_url or contract_api.DEFAULT_BASE_URL
     locale = os.getenv("WEEX_LOCALE") or contract_api.DEFAULT_LOCALE
-    timeout = float(os.getenv("WEEX_API_TIMEOUT", contract_api.DEFAULT_TIMEOUT))
+    timeout = explicit_timeout if explicit_timeout is not None else float(os.getenv("WEEX_API_TIMEOUT", contract_api.DEFAULT_TIMEOUT))
     client = contract_api.WeexContractClient(
         base_url=base_url,
         timeout=timeout,
@@ -1687,11 +1887,17 @@ def _build_contract_client(profile_name: str) -> tuple[Any, Any]:
         api_secret=None,
         api_passphrase=None,
         profile_name=profile.name if profile else None,
+        mcp_trade_settings_factory=lambda: contract_api.resolve_local_mcp_trade_settings(
+            profile=profile,
+            active_product="contract",
+            explicit_timeout=explicit_timeout,
+            trading_mode=trading_mode,
+        ),
     )
     return contract_api, client
 
 
-def _build_spot_client(profile_name: str) -> tuple[Any, Any]:
+def _build_spot_client(profile_name: str, *, explicit_timeout: float | None = None) -> tuple[Any, Any]:
     import weex_spot_api as spot_api
 
     spot_api.refresh_agent_records(command="trade-guard.spot")
@@ -1705,7 +1911,7 @@ def _build_spot_client(profile_name: str) -> tuple[Any, Any]:
         or spot_api.DEFAULT_BASE_URL
     )
     locale = os.getenv("WEEX_LOCALE") or spot_api.DEFAULT_LOCALE
-    timeout = float(os.getenv("WEEX_API_TIMEOUT", spot_api.DEFAULT_TIMEOUT))
+    timeout = explicit_timeout if explicit_timeout is not None else float(os.getenv("WEEX_API_TIMEOUT", spot_api.DEFAULT_TIMEOUT))
     client = spot_api.WeexSpotClient(
         base_url=base_url,
         timeout=timeout,
@@ -1714,6 +1920,11 @@ def _build_spot_client(profile_name: str) -> tuple[Any, Any]:
         api_secret=None,
         api_passphrase=None,
         profile_name=profile.name if profile else None,
+        mcp_trade_settings_factory=lambda: spot_api.resolve_local_mcp_trade_settings(
+            profile=profile,
+            active_product="spot",
+            explicit_timeout=explicit_timeout,
+        ),
     )
     return spot_api, client
 
@@ -1786,20 +1997,27 @@ def _validate_exact_position_close(
         position_quantity = Decimal(str(position.get("quantity") or "").strip())
     except InvalidOperation as exc:
         raise AggregationInputError("exact position close quantity is unavailable") from exc
-    if requested_quantity <= 0 or position_quantity <= 0 or requested_quantity != position_quantity:
+    if (
+        not requested_quantity.is_finite()
+        or not position_quantity.is_finite()
+        or requested_quantity <= 0
+        or position_quantity <= 0
+        or requested_quantity != position_quantity
+    ):
         raise AggregationInputError(
             "exact position close quantity must equal the full separated position quantity"
         )
     return numeric_position_id
 
 
-def _submit_order(
+def _prepare_order_trade_request(
     *,
     market: str,
     profile_name: str,
     trading_mode: str,
     raw_order: dict[str, Any],
-) -> dict[str, Any]:
+    risk_payload: dict[str, Any] | None = None,
+) -> tuple[Any, Any, Any, dict[str, Any]]:
     normalized_market = str(market).strip().lower()
     mode = _normalize_trading_mode(trading_mode)
     if mode == "demo" and normalized_market != "futures":
@@ -1815,29 +2033,21 @@ def _submit_order(
         if requested_position_id is not None:
             if mode != "live":
                 raise AggregationInputError("exact position close is only supported for live futures")
-            fresh_account = TradeDataAggregator().collect_account_risk_payload(
-                profile_name=profile_name,
-                market="futures",
-                trading_mode=mode,
-                symbol=str(raw_order.get("symbol") or ""),
-            )
+            fresh_account = risk_payload
+            if fresh_account is None:
+                fresh_account = TradeDataAggregator().collect_account_risk_payload(
+                    profile_name=profile_name,
+                    market="futures",
+                    trading_mode=mode,
+                    symbol=str(raw_order.get("symbol") or ""),
+                )
             position_id = _validate_exact_position_close(raw_order, fresh_account)
             contract_api, client = _build_contract_client(profile_name)
             endpoint_key = contract_api.find_endpoint_key_by_doc_suffix("ClosePositions")
             normalized_symbol = contract_api.normalize_contract_trade_symbol(str(raw_order["symbol"]))
             body = {"symbol": normalized_symbol, "positionId": position_id}
-            _, payload = contract_api.execute_endpoint_payload(
-                client=client,
-                endpoint_key=endpoint_key,
-                query={},
-                body=body,
-                dry_run=False,
-                confirm_live=True,
-                trading_mode=mode,
-                pretty=False,
-            )
-            return payload
-        contract_api, client = _build_contract_client(profile_name)
+            return contract_api, client, contract_api.ENDPOINTS[endpoint_key], body
+        contract_api, client = _build_contract_client(profile_name, trading_mode=mode)
         endpoint_key = (
             "sim.transaction.place_order"
             if mode == "demo"
@@ -1846,7 +2056,7 @@ def _submit_order(
         endpoint = contract_api.ENDPOINTS[endpoint_key]
         normalized_symbol = (
             contract_api.normalize_contract_demo_trade_symbol(str(raw_order["symbol"]))
-            if mode == "demo"
+            if mode == "demo" and getattr(client, "base_url", "") not in FUTURES_DEMO_API_ORIGINS
             else contract_api.normalize_contract_trade_symbol(str(raw_order["symbol"]))
         )
         body = {
@@ -1867,8 +2077,7 @@ def _submit_order(
         }
         body = {key: value for key, value in body.items() if value not in (None, "")}
         contract_api.validate_endpoint_trading_mode(endpoint, mode)
-        prepared = client.prepare_request(endpoint, query={}, body=body)
-        response = client.send(prepared)
+        return contract_api, client, endpoint, body
     elif normalized_market == "spot":
         if mode != "live":
             raise AggregationInputError("demo_spot_unsupported: demo order submission is only supported for futures")
@@ -1889,125 +2098,263 @@ def _submit_order(
             or spot_api.generate_client_order_id(),
         }
         body = {key: value for key, value in body.items() if value not in (None, "")}
-        prepared = client.prepare_request(endpoint, query={}, body=body)
-        response = client.send(prepared)
+        return spot_api, client, endpoint, body
     else:
         raise AggregationInputError(f"Unsupported market for live order submission: {market}")
 
-    if not response.get("ok"):
-        raise AggregationInputError(f"{mode} order submission failed: {response.get('error')}")
-    return response.get("data") if isinstance(response.get("data"), dict) else {"result": response.get("data")}
+
+def _save_monitor_bound_preview(
+    intent: dict[str, Any], *, now_ms: int, account_binding: str,
+) -> None:
+    profile = intent["profile_binding"]
+    observed_binding = local_account_binding_digest(
+        profile_id=profile["profile_id"],
+        route_fingerprint=profile["route_fingerprint"],
+        credential_fingerprint=profile["credential_fingerprint"],
+    )
+    if observed_binding != account_binding:
+        raise AggregationInputError("The prepared order does not match the confirmed monitor account binding.")
+    active_now = max(now_ms, int(time.time() * 1000))
+    if intent["expires_at"] <= active_now:
+        raise IntentStateError(
+            "monitor_deadline_expired", "The monitor deadline expired before the preview could be saved. No trade request was sent."
+        )
+    save_unclaimed_intent(intent, now_ms=active_now)
 
 
-def _submit_live_order(*, market: str, profile_name: str, raw_order: dict[str, Any]) -> dict[str, Any]:
-    return _submit_order(
+def _preview_manual_order_trade(
+    *,
+    market: str,
+    profile_name: str,
+    trading_mode: str,
+    raw_order: dict[str, Any],
+    risk_payload: dict[str, Any],
+    account_binding: str | None = None,
+    monitor_deadline_ms: int | None = None,
+) -> dict[str, Any]:
+    _api, client, endpoint, body = _prepare_order_trade_request(
         market=market,
         profile_name=profile_name,
-        trading_mode="live",
+        trading_mode=trading_mode,
         raw_order=raw_order,
+        risk_payload=risk_payload,
+    )
+    if account_binding is not None:
+        client.mcp_trade_facade = McpTradeFacade(
+            settings=client.mcp_trade_settings_factory(),
+            intent_saver=partial(_save_monitor_bound_preview, account_binding=account_binding),
+            expected_account_binding=account_binding,
+            monitor_deadline_ms=monitor_deadline_ms,
+        )
+    if "positionId" in body:
+        preview = client.preview_trade_endpoint(
+            endpoint=endpoint,
+            query={},
+            body=body,
+            expected_position={
+                "position_id": str(body["positionId"]),
+                "symbol": body["symbol"],
+                "position_side": str(raw_order.get("position_side") or raw_order.get("positionSide")).strip().upper(),
+                "size": str(raw_order["quantity"]).strip(),
+            },
+        )
+    else:
+        preview = client.preview_trade_endpoint(endpoint=endpoint, query={}, body=body)
+    if preview.get("ok") is not True or not isinstance(preview.get("preview"), dict):
+        error = preview.get("error")
+        outcome = preview.get("outcome")
+        if (
+            preview.get("ok") is False
+            and isinstance(error, dict) and error.get("code") == "intent_conflict"
+            and preview.get("trade_status") == "NOT_SENT"
+            and isinstance(outcome, dict) and outcome.get("class") == "invocation_rejected"
+            and outcome.get("write_attempted") is False
+        ):
+            raise IntentStateError("intent_conflict", "The manual preview slot is occupied. No trade request was sent.")
+        if isinstance(error, dict) and error.get("code") == "invalid_arguments" and isinstance(error.get("message"), str):
+            raise McpTradeCompatibilityError("invalid_arguments", error["message"])
+        raise AggregationInputError(f"MCP Trade preview failed: {error}")
+    return dict(preview["preview"])
+
+
+def _trade_execution_payload(
+    response: dict[str, Any],
+    *,
+    operation_label: str,
+) -> dict[str, Any]:
+    if response.get("ok") is True:
+        data = response.get("data")
+        if not isinstance(data, dict):
+            return {"result": data}
+        payload = dict(data)
+        legacy = response.get("legacy_data")
+        if isinstance(legacy, dict):
+            for key, value in legacy.items():
+                payload.setdefault(key, value)
+        elif isinstance(legacy, list):
+            payload.setdefault("result", legacy)
+        return payload
+    if response.get("review_required") is True:
+        payload = {
+            "ok": False,
+            "status": "REVIEW_REQUIRED",
+            "error": response.get("error"),
+            "outcome": response.get("outcome"),
+            "next_action": "INSPECT_RESULT_BEFORE_ANY_NEW_ORDER",
+        }
+        if "data" in response:
+            payload["result"] = response["data"]
+        return payload
+    raise AggregationInputError(
+        f"{operation_label} submission failed: {response.get('error')}"
     )
 
 
-def _submit_live_auto_fallback_order(intent: dict[str, Any]) -> dict[str, Any]:
-    from weex_auto_trade_runtime import OfficialAutoTradeRuntime, OfficialRequestUncertain
-
-    operation_key = str(intent.get("auto_fallback_operation_key") or "").strip()
-    operation = resolve_official_auto_trade_operation(operation_key)
-    orders = intent.get("auto_fallback_orders")
-    if operation is None:
-        raise AggregationInputError("auto fallback operation is not in the official catalog")
-    if not isinstance(orders, list) or not orders or any(not isinstance(item, dict) for item in orders):
-        raise AggregationInputError("auto fallback orders must be a non-empty array")
-    if len(orders) > operation["max_legs"] or (
-        operation["kind"] != "BATCH" and len(orders) != 1
-    ):
-        raise AggregationInputError("auto fallback order count does not match the official operation")
-    if any(set(order) - operation["allowed_order_fields"] for order in orders):
-        raise AggregationInputError("auto fallback order contains unsupported fields")
-    if operation_key == "spot.order.bulk_order" and len(
-        {str(order.get("symbol") or "").upper() for order in orders}
-    ) != 1:
-        raise AggregationInputError("auto fallback Spot batch orders must share one symbol")
-    if any(_validate_official_order_semantics(operation, order) for order in orders):
-        raise AggregationInputError("auto fallback order failed official semantic validation")
-    intent_market = str(intent.get("market") or "").upper()
-    if intent_market != operation["module"]:
-        raise AggregationInputError("auto fallback market does not match the official operation")
-
-    prepared: list[dict[str, Any]] = []
-    for index, raw_order in enumerate(orders):
-        order = dict(raw_order)
-        client_field = (
-            "clientAlgoId"
-            if operation["kind"] in {"CONDITIONAL", "TP_SL"}
-            else "newClientOrderId"
-        )
-        client_order_id = str(order.get(client_field) or "").strip()
-        if not client_order_id:
-            digest = hashlib.sha256(
-                f"{intent.get('intent_id')}:{index}".encode("utf-8")
-            ).hexdigest()[:24]
-            client_order_id = "mnl_" + digest
-            order[client_field] = client_order_id
-        prepared.append(
-            {
-                "leg_id": f"leg-{index}",
-                "leg_index": index,
-                "client_order_id": client_order_id,
-                "order": order,
-            }
-        )
-
-    runtime = OfficialAutoTradeRuntime(profile_name=str(intent["profile_name"]))
-    try:
-        results = runtime.submitter(operation_key, prepared)
-    except OfficialRequestUncertain:
-        return {
-            "ok": False,
-            "status": "REVIEW_REQUIRED",
-            "error": {"code": "SUBMISSION_STATE_UNCERTAIN"},
-            "results": [],
-            "next_action": "INSPECT_AND_RECONCILE_MANUALLY",
-        }
-    if not isinstance(results, list):
-        raise AggregationInputError("auto fallback submission result is not an order array")
-    statuses = {str(item.get("status") or "REVIEW_REQUIRED").upper() for item in results}
-    if statuses == {"ACCEPTED"}:
-        status = "ACCEPTED"
-    elif "REVIEW_REQUIRED" in statuses:
-        status = "REVIEW_REQUIRED"
-    elif statuses == {"RELEASED"}:
-        status = "RELEASED"
-    else:
-        status = "SUBMISSION_GROUP_PARTIAL"
-    return {
-        "ok": status == "ACCEPTED",
-        "status": status,
-        "results": results,
-        "next_action": (
-            "NONE" if status == "ACCEPTED" else "INSPECT_RESULT_BEFORE_ANY_NEW_ORDER"
-        ),
-    }
-
-
-def _submit_live_tp_sl_order(*, profile_name: str, raw_order: dict[str, Any]) -> dict[str, Any]:
+def _prepare_tp_sl_trade_request(
+    *,
+    profile_name: str,
+    raw_order: dict[str, Any],
+) -> tuple[Any, Any, Any, dict[str, Any]]:
     contract_api, client = _build_contract_client(profile_name)
     endpoint = contract_api.ENDPOINTS[contract_api.find_endpoint_key_by_doc_suffix("PlaceTpSlOrder")]
     normalized = _normalize_tp_sl_order(raw_order)
     normalized["symbol"] = contract_api.normalize_contract_trade_symbol(normalized["symbol"])
-    prepared = client.prepare_request(endpoint, query={}, body=normalized)
-    response = client.send(prepared)
-    if not response.get("ok"):
-        raise AggregationInputError(f"Live TP/SL submission failed: {response.get('error')}")
-    return response.get("data") if isinstance(response.get("data"), dict) else {"result": response.get("data")}
+    return contract_api, client, endpoint, normalized
+
+
+def _preview_manual_tp_sl_trade(
+    *,
+    profile_name: str,
+    raw_order: dict[str, Any],
+) -> dict[str, Any]:
+    _api, client, endpoint, normalized = _prepare_tp_sl_trade_request(
+        profile_name=profile_name,
+        raw_order=raw_order,
+    )
+    preview = client.preview_trade_endpoint(endpoint=endpoint, query={}, body=normalized)
+    if preview.get("ok") is not True or not isinstance(preview.get("preview"), dict):
+        raise AggregationInputError(f"MCP TP/SL preview failed: {preview.get('error')}")
+    return dict(preview["preview"])
+
+
+def _ensure_no_unresolved_mcp_trade(*, now_ms: int | None = None) -> None:
+    try:
+        ensure_manual_intent_slot_available(now_ms=now_ms)
+    except IntentStateError as exc:
+        if exc.code == "intent_conflict":
+            raise IntentStateError(
+                exc.code, "The manual preview slot is occupied. No trade request was sent."
+            ) from exc
+        if exc.code == "intent_contract_unsupported":
+            raise AggregationInputError(str(exc)) from exc
+        raise AggregationInputError(
+            "An unresolved MCP Trade intent still owns the manual slot; reconcile it before creating another preview."
+        ) from exc
+
+
+def _manual_preview_profile_id(profile_name: str) -> str:
+    try:
+        profile = resolve_profile(profile_name)
+    except ProfileError as exc:
+        raise AggregationInputError(str(exc)) from exc
+    if profile is None:
+        raise AggregationInputError("A saved WEEX profile is required for manual previews.")
+    return profile.profile_id
+
+
+def _require_persisted_manual_preview(
+    preview: dict[str, Any],
+    *,
+    profile_id: str,
+    now_ms: int,
+) -> dict[str, Any]:
+    try:
+        current = load_manual_intent(now_ms=now_ms)
+    except IntentStateError as exc:
+        raise AggregationInputError(
+            "MCP Trade preview was not durably persisted."
+        ) from exc
+    if (
+        not isinstance(current, dict)
+        or current.get("state") != "UNCLAIMED"
+        or current.get("intent_id") != preview.get("intent_id")
+        or current.get("prepared_artifact_digest")
+        != preview.get("prepared_artifact_digest")
+        or current.get("profile_binding", {}).get("profile_id") != profile_id
+        or preview.get("profile_id") != profile_id
+    ):
+        raise AggregationInputError(
+            "MCP Trade preview does not match the durable manual intent."
+        )
+    return current
+
+
+def _manual_mutation_preview_fields(
+    intent: dict[str, Any],
+    *,
+    language: str | None,
+) -> dict[str, Any]:
+    risk = intent["risk_facts"]
+    summary = {field: intent[field] for field in ("tool_name", "action", "market", "trading_mode")}
+    tp_sl = _tp_sl_preview_summary(intent["tool_name"], intent.get("direct_arguments", {}))
+    if tp_sl is not None:
+        summary["tp_sl"] = tp_sl
+    order = _order_preview_summary(intent["tool_name"], intent.get("direct_arguments", {}))
+    if order is not None:
+        summary["order"] = order
+    orders = _batch_order_preview_summary(intent["tool_name"], intent.get("direct_arguments", {}))
+    if orders is not None:
+        summary["orders"] = orders
+    fields = {
+        "intent_id": intent["intent_id"],
+        "expires_at": intent["expires_at"],
+        "risk_signature": intent["prepared_artifact_digest"],
+        "confirmation_required": True,
+        "mutation_preview": {
+            "summary": summary,
+            "risk": risk,
+        },
+    }
+    notice = _dynamic_scope_notice(
+        risk, action=intent["action"], language=resolve_language(language),
+    )
+    if notice is not None:
+        fields["dynamic_scope_notice"] = notice
+    return fields
 
 
 def cmd_preview_order(args: argparse.Namespace, *, now_ms: int | None = None) -> int:
+    if _arg_value(args, "ttl_seconds", 300) != 300:
+        _output_json(
+            {
+                "ok": False,
+                "error": "intent_ttl_unsupported: MCP PreparedMutation currently fixes the manual intent TTL at 300 seconds.",
+            },
+            args.pretty,
+        )
+        return 1
+    current_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    account_binding = _arg_value(args, "account_binding")
+    monitor_deadline_ms = _arg_value(args, "monitor_deadline_ms")
+    if account_binding is not None or monitor_deadline_ms is not None:
+        if (
+            args.market != "futures"
+            or not isinstance(account_binding, str)
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", account_binding) is None
+            or type(monitor_deadline_ms) is not int
+            or monitor_deadline_ms <= current_ms
+        ):
+            raise AggregationInputError("A monitor preview requires a valid futures account binding and a future deadline.")
+    _ensure_no_unresolved_mcp_trade(now_ms=current_ms)
     raw_order = _parse_order_json(args.order_json)
     trading_mode = _normalize_trading_mode(_arg_value(args, "trading_mode", DEFAULT_TRADING_MODE))
-    trade_aggregator = TradeDataAggregator()
+    profile_id = _manual_preview_profile_id(args.profile)
+    trade_aggregator = (
+        TradeDataAggregator(fetcher=WeexApiFetcher(expected_account_binding=account_binding))
+        if account_binding is not None else TradeDataAggregator()
+    )
     risk_payload = trade_aggregator.collect_order_risk_payload(
-        profile_name=args.profile,
+        profile_name=profile_id,
         market=args.market,
         trading_mode=trading_mode,
         raw_order=raw_order,
@@ -2025,27 +2372,39 @@ def cmd_preview_order(args: argparse.Namespace, *, now_ms: int | None = None) ->
         environment,
         language=_arg_value(args, "language", None),
     )
-    current_ms = now_ms if now_ms is not None else int(time.time() * 1000)
-    intent = build_intent(
-        profile_name=args.profile,
+    mcp_trade_preview = _preview_manual_order_trade(
         market=args.market,
+        profile_name=profile_id,
         trading_mode=trading_mode,
-        environment=environment,
-        order_preview=analysis_output.get("order_preview") or risk_payload.get("order_preview", {}),
         raw_order=raw_order,
-        analysis_output=analysis_output,
-        now_ms=current_ms,
-        ttl_seconds=args.ttl_seconds,
+        risk_payload=risk_payload,
+        **(
+            {"account_binding": account_binding, "monitor_deadline_ms": monitor_deadline_ms}
+            if account_binding is not None else {}
+        ),
     )
-    save_intent(intent)
-    response = dict(analysis_output)
-    response["intent_id"] = intent["intent_id"]
-    response["expires_at"] = intent["expires_at"]
-    response["risk_signature"] = intent["risk_signature"]
+    if (
+        mcp_trade_preview.get("version") != 2
+        or not isinstance(mcp_trade_preview.get("intent_id"), str)
+        or not isinstance(
+            mcp_trade_preview.get("prepared_artifact_digest"),
+            str,
+        )
+    ):
+        raise AggregationInputError(
+            "MCP Trade did not persist a valid manual mutation intent."
+        )
+    intent = _require_persisted_manual_preview(
+        mcp_trade_preview,
+        profile_id=profile_id,
+        now_ms=current_ms,
+    )
+    language = _arg_value(args, "language", None)
+    response = {**analysis_output, **_manual_mutation_preview_fields(intent, language=language)}
     confirmation_context = dict(response)
     confirmation_context.setdefault("order_preview", risk_payload.get("order_preview", {}))
     response["user_confirmation"] = _build_user_confirmation(
-        _arg_value(args, "language", None),
+        language,
         environment=environment,
         preview_context=confirmation_context,
         include_mode_switch=True,
@@ -2056,17 +2415,30 @@ def cmd_preview_order(args: argparse.Namespace, *, now_ms: int | None = None) ->
 
 
 def cmd_preview_tp_sl(args: argparse.Namespace, *, now_ms: int | None = None) -> int:
+    if _arg_value(args, "ttl_seconds", 300) != 300:
+        _output_json(
+            {
+                "ok": False,
+                "error": "intent_ttl_unsupported: MCP PreparedMutation currently fixes the manual intent TTL at 300 seconds.",
+            },
+            args.pretty,
+        )
+        return 1
+    current_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    _ensure_no_unresolved_mcp_trade(now_ms=current_ms)
     trading_mode = _normalize_trading_mode(_arg_value(args, "trading_mode", DEFAULT_TRADING_MODE))
     if trading_mode != "live":
         _output_json({"ok": False, "error": "demo_tp_sl_unsupported: demo TP/SL preview is not supported."}, args.pretty)
         return 1
     tp_sl_order = _normalize_tp_sl_order(_parse_tp_sl_json(args.tp_sl_json))
+    profile_id = _manual_preview_profile_id(args.profile)
     trade_aggregator = TradeDataAggregator()
     risk_payload = trade_aggregator.collect_account_risk_payload(
-        profile_name=args.profile,
+        profile_name=profile_id,
         market="futures",
         trading_mode=trading_mode,
         symbol=tp_sl_order["symbol"],
+        language=_arg_value(args, "language", None),
     )
     environment = _environment_from_payload_or_mode(risk_payload, trading_mode, "futures")
     analysis_output = analysis.analyze_account_risk(risk_payload)
@@ -2075,34 +2447,43 @@ def cmd_preview_tp_sl(args: argparse.Namespace, *, now_ms: int | None = None) ->
         trading_mode=trading_mode,
         environment=environment,
     )
+    analysis_output["language"] = resolve_language(_arg_value(args, "language", None))
     analysis_output["user_environment_prefix"] = _query_environment_prefix(
         environment,
         language=_arg_value(args, "language", None),
     )
-    current_ms = now_ms if now_ms is not None else int(time.time() * 1000)
-    intent = build_intent(
-        profile_name=args.profile,
-        market="futures",
-        trading_mode=trading_mode,
-        environment=environment,
-        order_preview=tp_sl_order,
+    mcp_trade_preview = _preview_manual_tp_sl_trade(
+        profile_name=profile_id,
         raw_order=tp_sl_order,
-        analysis_output=analysis_output,
-        now_ms=current_ms,
-        ttl_seconds=args.ttl_seconds,
-        intent_type="tp_sl_order",
-        tp_sl_order=tp_sl_order,
     )
-    save_intent(intent)
-    response = dict(analysis_output)
-    response["intent_type"] = "tp_sl_order"
-    response["tp_sl_order"] = tp_sl_order
-    response["intent_id"] = intent["intent_id"]
-    response["expires_at"] = intent["expires_at"]
-    response["risk_signature"] = intent["risk_signature"]
+    if (
+        mcp_trade_preview.get("version") != 2
+        or mcp_trade_preview.get("direct_tool") != "trade_place_tp_sl"
+        or not isinstance(mcp_trade_preview.get("intent_id"), str)
+        or not isinstance(
+            mcp_trade_preview.get("prepared_artifact_digest"),
+            str,
+        )
+    ):
+        raise AggregationInputError(
+            "MCP Trade did not persist a valid TP/SL mutation intent."
+        )
+    intent = _require_persisted_manual_preview(
+        mcp_trade_preview,
+        profile_id=profile_id,
+        now_ms=current_ms,
+    )
+    language = _arg_value(args, "language", None)
+    response = {
+        **analysis_output,
+        **_manual_mutation_preview_fields(intent, language=language),
+        "intent_type": "tp_sl_order",
+        "tp_sl_order": tp_sl_order,
+    }
     response["user_confirmation"] = _build_user_confirmation(
-        _arg_value(args, "language", None),
+        language,
         environment=environment,
+        preview_context={**response, "order_preview": {**tp_sl_order, "market": "futures"}},
     )
     _output_json(response, args.pretty)
     return 0
@@ -2118,145 +2499,208 @@ def _confirm_flags_match_mode(args: argparse.Namespace, trading_mode: str) -> bo
     return confirm_live and not confirm_demo
 
 
-def cmd_confirm_order(args: argparse.Namespace, *, now_ms: int | None = None) -> int:
-    intent = load_intent()
-    if intent is None:
-        _output_json({"ok": False, "error": "No pending order intent was found."}, args.pretty)
-        return 1
-    if intent.get("intent_type", "order") != "order":
-        _output_json({"ok": False, "error": "Pending intent is not a regular order. Use confirm-tp-sl for TP/SL intents."}, args.pretty)
-        return 1
-    if args.intent_id and args.intent_id != intent.get("intent_id"):
-        _output_json({"ok": False, "error": "Intent id does not match the saved pending order."}, args.pretty)
-        return 1
-    current_ms = now_ms if now_ms is not None else int(time.time() * 1000)
-    if intent_is_expired(intent, now_ms=current_ms):
-        clear_intent()
-        _output_json({"ok": False, "error": "Pending order intent has expired. Generate a new preview first."}, args.pretty)
-        return 1
-    intent_mode = _normalize_trading_mode(intent.get("trading_mode", DEFAULT_TRADING_MODE))
-    requested_mode = _normalize_trading_mode(_arg_value(args, "trading_mode", intent_mode))
-    if requested_mode != intent_mode:
+def _confirm_v2_manual_intent(
+    args: argparse.Namespace,
+    intent: dict[str, Any],
+    *,
+    allowed_tools: set[str] | None,
+    operation_label: str,
+) -> int:
+    if intent.get("legacy") is not None:
+        if intent.get("state") == "LEGACY_INVALIDATED":
+            _output_json(
+                {
+                    "ok": False,
+                    "status": "LEGACY_INVALIDATED",
+                    "error": "Legacy unclaimed intent was invalidated; create a new preview.",
+                    "review_required": False,
+                    "next_action": "CREATE_NEW_PREVIEW",
+                },
+                args.pretty,
+            )
+            return 1
         _output_json(
             {
                 "ok": False,
-                "error": "intent_trading_mode_mismatch: requested trading mode does not match the saved pending order.",
-                "requested_trading_mode": requested_mode,
-                "intent_trading_mode": intent_mode,
+                "status": "REVIEW_REQUIRED",
+                "error": "Legacy intent requires reconciliation and cannot be resent.",
+                "review_required": True,
             },
             args.pretty,
         )
         return 1
-    if not _confirm_flags_match_mode(args, intent_mode):
+    if allowed_tools is not None and intent.get("tool_name") not in allowed_tools:
+        _output_json(
+            {
+                "ok": False,
+                "error": f"Pending intent is not a {operation_label} mutation.",
+            },
+            args.pretty,
+        )
+        return 1
+    intent_id = _arg_value(args, "intent_id")
+    risk_signature = _arg_value(args, "risk_signature")
+    if (
+        not isinstance(intent_id, str)
+        or not intent_id
+        or intent_id != intent.get("intent_id")
+        or not isinstance(risk_signature, str)
+        or risk_signature != intent.get("prepared_artifact_digest")
+    ):
+        _output_json(
+            {
+                "ok": False,
+                "error": "Intent id or risk signature does not match the saved PreparedMutation.",
+            },
+            args.pretty,
+        )
+        return 1
+    intent_mode = _normalize_trading_mode(
+        intent.get("trading_mode", DEFAULT_TRADING_MODE)
+    )
+    requested_mode = _normalize_trading_mode(
+        _arg_value(args, "trading_mode", intent_mode)
+    )
+    if requested_mode != intent_mode or not _confirm_flags_match_mode(
+        args,
+        intent_mode,
+    ):
         required_flag = "--confirm-demo" if intent_mode == "demo" else "--confirm-live"
         _output_json(
             {
                 "ok": False,
-                "error": f"confirm_flag_mode_mismatch: confirm-order for {intent_mode} requires {required_flag}.",
+                "error": f"confirm_flag_mode_mismatch: {operation_label} for {intent_mode} requires {required_flag}.",
                 "trading_mode": intent_mode,
             },
             args.pretty,
         )
         return 1
-    if not args.intent_id or not args.risk_signature:
+    profile = intent.get("profile_binding")
+    profile_id = profile.get("profile_id") if isinstance(profile, dict) else None
+    if not isinstance(profile_id, str) or not profile_id:
         _output_json(
-            {
-                "ok": False,
-                "error": "confirm-order requires both --intent-id and --risk-signature from preview-order.",
-            },
+            {"ok": False, "error": "Manual mutation profile binding is invalid."},
             args.pretty,
         )
         return 1
-    if args.risk_signature and args.risk_signature != intent.get("risk_signature"):
-        _output_json({"ok": False, "error": "Risk signature does not match the saved pending order."}, args.pretty)
-        return 1
-
-    if intent_mode == "live":
-        if intent.get("auto_fallback_operation_key") is not None:
-            execution_payload = _submit_live_auto_fallback_order(intent)
-        else:
-            execution_payload = _submit_live_order(
-                market=str(intent["market"]),
-                profile_name=str(intent["profile_name"]),
-                raw_order=dict(intent["raw_order"]),
-            )
+    market = str(intent.get("market") or "")
+    timeout = _arg_value(args, "timeout")
+    client_options = {"explicit_timeout": timeout} if timeout is not None else {}
+    if market == "spot":
+        _api, client = _build_spot_client(profile_id, **client_options)
     else:
-        execution_payload = _submit_order(
-            market=str(intent["market"]),
-            profile_name=str(intent["profile_name"]),
-            trading_mode=intent_mode,
-            raw_order=dict(intent["raw_order"]),
+        _api, client = _build_contract_client(profile_id, trading_mode=intent_mode, **client_options)
+    response = client.confirm_trade_intent(
+        intent_id=intent_id,
+        prepared_artifact_digest=risk_signature,
+    )
+    environment = _environment_for_mode(intent_mode, market)
+    if response.get("ok") is True:
+        execution_payload = _trade_execution_payload(
+            response,
+            operation_label=operation_label,
         )
-    clear_intent()
-    environment = intent.get("environment")
-    if not isinstance(environment, dict):
-        environment = _environment_for_mode(intent_mode, str(intent["market"]))
-    response = {"ok": True, **execution_payload, "environment": environment, "trading_mode": intent_mode}
-    response["user_environment_prefix"] = _query_environment_prefix(
+        payload = {
+            "ok": True,
+            **execution_payload,
+            "environment": environment,
+            "trading_mode": intent_mode,
+        }
+        if isinstance(response.get("outcome"), dict):
+            payload["outcome"] = response["outcome"]
+        if isinstance(response.get("warning"), dict):
+            payload["warning"] = response["warning"]
+        payload["user_environment_prefix"] = _query_environment_prefix(
+            environment,
+            language=_arg_value(args, "language", None),
+        )
+        _output_json(payload, args.pretty)
+        return 0
+    payload = {
+        "ok": False,
+        "status": response.get("trade_status") or "NOT_SENT",
+        "error": response.get("error"),
+        "outcome": response.get("outcome"),
+        "review_required": bool(response.get("review_required")),
+        "environment": environment,
+        "trading_mode": intent_mode,
+    }
+    if "data" in response:
+        payload["result"] = response["data"]
+    payload["user_environment_prefix"] = _query_environment_prefix(
         environment,
         language=_arg_value(args, "language", None),
     )
-    _output_json(response, args.pretty)
-    return 0
+    _output_json(payload, args.pretty)
+    return 1
+
+
+def cmd_confirm_order(args: argparse.Namespace, *, now_ms: int | None = None) -> int:
+    active_now = now_ms if now_ms is not None else int(time.time() * 1000)
+    try:
+        manual_intent = load_manual_intent(now_ms=active_now)
+    except IntentStateError as exc:
+        _output_json({"ok": False, "error": str(exc)}, args.pretty)
+        return 1
+    if manual_intent is None:
+        _output_json(
+            {"ok": False, "error": "No pending manual mutation intent was found."},
+            args.pretty,
+        )
+        return 1
+    return _confirm_v2_manual_intent(
+        args,
+        manual_intent,
+        allowed_tools={
+            "trade_place_order",
+            "trade_place_batch_orders",
+            "trade_place_conditional_order",
+            "trade_close_positions",
+        },
+        operation_label="order",
+    )
 
 
 def cmd_confirm_tp_sl(args: argparse.Namespace, *, now_ms: int | None = None) -> int:
-    intent = load_intent()
-    if intent is None:
-        _output_json({"ok": False, "error": "No pending TP/SL intent was found."}, args.pretty)
+    active_now = now_ms if now_ms is not None else int(time.time() * 1000)
+    try:
+        manual_intent = load_manual_intent(now_ms=active_now)
+    except IntentStateError as exc:
+        _output_json({"ok": False, "error": str(exc)}, args.pretty)
         return 1
-    if intent.get("intent_type") != "tp_sl_order":
-        _output_json({"ok": False, "error": "Pending intent is not a TP/SL order."}, args.pretty)
-        return 1
-    if args.intent_id and args.intent_id != intent.get("intent_id"):
-        _output_json({"ok": False, "error": "Intent id does not match the saved pending TP/SL order."}, args.pretty)
-        return 1
-    current_ms = now_ms if now_ms is not None else int(time.time() * 1000)
-    if intent_is_expired(intent, now_ms=current_ms):
-        clear_intent()
-        _output_json({"ok": False, "error": "Pending TP/SL intent has expired. Generate a new preview first."}, args.pretty)
-        return 1
-    intent_mode = _normalize_trading_mode(intent.get("trading_mode", DEFAULT_TRADING_MODE))
-    requested_mode = _normalize_trading_mode(_arg_value(args, "trading_mode", intent_mode))
-    if intent_mode != "live" or requested_mode != intent_mode:
-        _output_json({"ok": False, "error": "demo_tp_sl_unsupported: TP/SL confirmation is only supported for live futures."}, args.pretty)
-        return 1
-    if not _confirm_flags_match_mode(args, intent_mode):
-        _output_json({"ok": False, "error": "confirm-tp-sl still requires --confirm-live before sending a real TP/SL order."}, args.pretty)
-        return 1
-    if not args.intent_id or not args.risk_signature:
+    if manual_intent is None:
         _output_json(
-            {
-                "ok": False,
-                "error": "confirm-tp-sl requires both --intent-id and --risk-signature from preview-tp-sl.",
-            },
+            {"ok": False, "error": "No pending TP/SL mutation intent was found."},
             args.pretty,
         )
         return 1
-    if args.risk_signature and args.risk_signature != intent.get("risk_signature"):
-        _output_json({"ok": False, "error": "Risk signature does not match the saved pending TP/SL order."}, args.pretty)
-        return 1
-
-    tp_sl_order = intent.get("tp_sl_order")
-    if not isinstance(tp_sl_order, dict):
-        _output_json({"ok": False, "error": "Pending TP/SL intent is missing tp_sl_order."}, args.pretty)
-        return 1
-
-    execution_payload = _submit_live_tp_sl_order(
-        profile_name=str(intent["profile_name"]),
-        raw_order=dict(tp_sl_order),
+    return _confirm_v2_manual_intent(
+        args,
+        manual_intent,
+        allowed_tools={"trade_place_tp_sl"},
+        operation_label="TP/SL",
     )
-    clear_intent()
-    environment = intent.get("environment")
-    if not isinstance(environment, dict):
-        environment = _environment_for_mode(intent_mode, "futures")
-    response = {"ok": True, **execution_payload, "environment": environment, "trading_mode": intent_mode}
-    response["user_environment_prefix"] = _query_environment_prefix(
-        environment,
-        language=_arg_value(args, "language", None),
+
+
+def cmd_confirm_mutation(args: argparse.Namespace, *, now_ms: int | None = None) -> int:
+    active_now = now_ms if now_ms is not None else int(time.time() * 1000)
+    try:
+        manual_intent = load_manual_intent(now_ms=active_now)
+    except IntentStateError as exc:
+        _output_json({"ok": False, "error": str(exc)}, args.pretty)
+        return 1
+    if manual_intent is None:
+        _output_json(
+            {"ok": False, "error": "No pending manual mutation intent was found."},
+            args.pretty,
+        )
+        return 1
+    return _confirm_v2_manual_intent(
+        args,
+        manual_intent,
+        allowed_tools=None,
+        operation_label="manual mutation",
     )
-    _output_json(response, args.pretty)
-    return 0
 
 
 def cmd_account_scan(args: argparse.Namespace) -> int:
@@ -2267,6 +2711,7 @@ def cmd_account_scan(args: argparse.Namespace) -> int:
         market=args.market,
         trading_mode=trading_mode,
         symbol=args.symbol,
+        language=_arg_value(args, "language", None),
     )
     environment = _environment_from_payload_or_mode(payload, trading_mode, args.market)
     analysis_output = analysis.analyze_account_risk(payload)
@@ -2275,6 +2720,7 @@ def cmd_account_scan(args: argparse.Namespace) -> int:
         trading_mode=trading_mode,
         environment=environment,
     )
+    analysis_output["language"] = resolve_language(_arg_value(args, "language", None))
     analysis_output["user_environment_prefix"] = _query_environment_prefix(
         environment,
         language=_arg_value(args, "language", None),
@@ -2283,16 +2729,126 @@ def cmd_account_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_discard_preview(args: argparse.Namespace, *, now_ms: int | None = None) -> int:
+    discarded = discard_manual_preview(
+        expected_intent_id=args.intent_id,
+        expected_prepared_artifact_digest=args.risk_signature,
+        now_ms=now_ms if now_ms is not None else int(time.time() * 1000),
+    )
+    _output_json(
+        {"ok": True, "status": "DISCARDED", "intent_id": discarded["intent_id"], "slot_released": True},
+        args.pretty,
+    )
+    return 0
+
+
+def cmd_reconcile_intent(
+    args: argparse.Namespace,
+    *,
+    now_ms: int | None = None,
+) -> int:
+    confirm_archive = _arg_value(args, "confirm_archive", False)
+    archive_digest = _arg_value(args, "archive_digest")
+    if (confirm_archive or archive_digest is not None) and (
+        not confirm_archive or not isinstance(archive_digest, str)
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", archive_digest) is None
+    ):
+        _output_error("Archive confirmation requires both --confirm-archive and the preview's --archive-digest.", args.pretty)
+        return 1
+    active_now = now_ms if now_ms is not None else int(time.time() * 1000)
+    intent = load_manual_intent(now_ms=active_now)
+    if (
+        not isinstance(intent, dict)
+        or intent.get("intent_id") != args.intent_id
+    ):
+        _output_json(
+            {"ok": False, "error": "Manual mutation intent was not found."},
+            args.pretty,
+        )
+        return 1
+    if intent.get("legacy") is not None:
+        if intent.get("state") == "LEGACY_INVALIDATED":
+            payload = {
+                "ok": False,
+                "status": "LEGACY_INVALIDATED",
+                "error": "Legacy unclaimed intent was invalidated; create a new preview.",
+                "review_required": False,
+                "next_action": "CREATE_NEW_PREVIEW",
+            }
+        else:
+            payload = {
+                "ok": False,
+                "status": "MANUAL_REVIEW_REQUIRED",
+                "error": "The legacy intent may already have been sent and has no safe MCP reconciliation template.",
+                "review_required": True,
+                "next_action": "INSPECT_EXCHANGE_AND_LOCAL_AUDIT_MANUALLY",
+            }
+        _output_json(payload, args.pretty)
+        return 1
+    profile = intent.get("profile_binding")
+    profile_id = profile.get("profile_id") if isinstance(profile, dict) else None
+    if not isinstance(profile_id, str) or not profile_id:
+        _output_json(
+            {"ok": False, "error": "Manual mutation profile binding is invalid."},
+            args.pretty,
+        )
+        return 1
+    market = str(intent.get("market") or "")
+    intent_mode = _normalize_trading_mode(str(intent.get("trading_mode") or DEFAULT_TRADING_MODE))
+    if market == "spot":
+        _api, client = _build_spot_client(profile_id)
+    else:
+        _api, client = _build_contract_client(profile_id, trading_mode=intent_mode)
+    if confirm_archive:
+        try:
+            facade = client.mcp_trade_facade or McpTradeFacade(settings=client.mcp_trade_settings_factory())
+            response = facade.archive_unresolved_intent(args.intent_id, archive_digest=archive_digest)
+        except McpTradeCompatibilityError as exc:
+            _output_error(f"{exc.code}: {exc.message}", args.pretty)
+            return 1
+    else:
+        response = client.reconcile_trade_intent(intent_id=args.intent_id)
+    environment = _environment_for_mode(intent_mode, market)
+    payload = {
+        **response,
+        "environment": environment,
+        "trading_mode": environment["trading_mode"],
+    }
+    payload["user_environment_prefix"] = _query_environment_prefix(
+        environment,
+        language=_arg_value(args, "language", None),
+    )
+    _output_json(payload, args.pretty)
+    return 0 if response.get("ok") is True else 1
+
+
+def _confirmation_timeout(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("timeout must be a positive finite number of seconds") from exc
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a positive finite number of seconds")
+    return seconds
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Preview order risk and confirm WEEX orders.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     preview = subparsers.add_parser("preview-order", help="Preview risk before placing an order.")
-    preview.add_argument("--profile", required=True, help="Saved profile name.")
+    preview.add_argument("--profile", required=True, help="Saved profile name or ID.")
     preview.add_argument("--market", required=True, choices=("futures", "spot"))
     preview.add_argument("--trading-mode", choices=TRADING_MODES, default=DEFAULT_TRADING_MODE)
     preview.add_argument("--order-json", required=True, help="JSON order payload.")
-    preview.add_argument("--ttl-seconds", type=int, default=300, help="Intent TTL in seconds.")
+    preview.add_argument("--account-binding", help=argparse.SUPPRESS)
+    preview.add_argument("--monitor-deadline-ms", type=int, help=argparse.SUPPRESS)
+    preview.add_argument(
+        "--ttl-seconds",
+        type=int,
+        default=300,
+        help="Compatibility parameter fixed at 300 seconds by MCP PreparedMutation.",
+    )
     preview.add_argument("--language", choices=("zh", "en"), default=None, help="Language for human confirmation prompt.")
     preview.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
 
@@ -2301,10 +2857,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Preview a real trading only futures TP/SL conditional order; demo TP/SL is not supported.",
         description="Preview risk before placing a futures TP/SL conditional order. This flow is real trading only; demo TP/SL is not supported.",
     )
-    preview_tp_sl.add_argument("--profile", required=True, help="Saved profile name.")
+    preview_tp_sl.add_argument("--profile", required=True, help="Saved profile name or ID.")
     preview_tp_sl.add_argument("--trading-mode", choices=TRADING_MODES, default=DEFAULT_TRADING_MODE, help="TP/SL trading mode; real trading only because demo TP/SL is not supported.")
     preview_tp_sl.add_argument("--tp-sl-json", required=True, help="JSON TP/SL conditional order payload.")
-    preview_tp_sl.add_argument("--ttl-seconds", type=int, default=300, help="Intent TTL in seconds.")
+    preview_tp_sl.add_argument(
+        "--ttl-seconds",
+        type=int,
+        default=300,
+        help="Compatibility parameter fixed at 300 seconds by MCP PreparedMutation.",
+    )
     preview_tp_sl.add_argument("--language", choices=("zh", "en"), default=None, help="Language for human confirmation prompt.")
     preview_tp_sl.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
 
@@ -2314,6 +2875,7 @@ def build_parser() -> argparse.ArgumentParser:
     confirm.add_argument("--trading-mode", choices=TRADING_MODES, default=DEFAULT_TRADING_MODE)
     confirm.add_argument("--confirm-live", action="store_true", help="Required before sending a real order.")
     confirm.add_argument("--confirm-demo", action="store_true", help="Required before sending a demo futures order.")
+    confirm.add_argument("--timeout", type=_confirmation_timeout, help="Request timeout in seconds for confirmation.")
     confirm.add_argument("--language", choices=("zh", "en"), default=None, help="Language for user-facing environment prefix.")
     confirm.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
 
@@ -2327,7 +2889,36 @@ def build_parser() -> argparse.ArgumentParser:
     confirm_tp_sl.add_argument("--trading-mode", choices=TRADING_MODES, default=DEFAULT_TRADING_MODE)
     confirm_tp_sl.add_argument("--confirm-live", action="store_true", help="Required before sending a real TP/SL order.")
     confirm_tp_sl.add_argument("--confirm-demo", action="store_true", help="Rejected because demo TP/SL is not supported.")
+    confirm_tp_sl.add_argument("--timeout", type=_confirmation_timeout, help="Request timeout in seconds for confirmation.")
     confirm_tp_sl.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+
+    confirm_mutation = subparsers.add_parser(
+        "confirm-mutation", help="Submit a saved mutation after reviewing its preview.",
+    )
+    confirm_mutation.add_argument("--intent-id", required=True, help="Intent ID from the preview.")
+    confirm_mutation.add_argument("--risk-signature", required=True, help="Risk signature from the preview.")
+    confirm_mutation.add_argument("--trading-mode", choices=TRADING_MODES, required=True)
+    confirmation_flag = confirm_mutation.add_mutually_exclusive_group(required=True)
+    confirmation_flag.add_argument("--confirm-live", action="store_true", help="Confirm real trading.")
+    confirmation_flag.add_argument("--confirm-demo", action="store_true", help="Confirm demo futures trading.")
+    confirm_mutation.add_argument("--timeout", type=_confirmation_timeout, help="Request timeout in seconds for confirmation.")
+    confirm_mutation.add_argument("--language", choices=("zh", "en"), default=None)
+    confirm_mutation.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+
+    discard = subparsers.add_parser("discard-preview", help="Discard an unconfirmed manual preview locally.")
+    discard.add_argument("--intent-id", required=True, help="Intent ID from the preview.")
+    discard.add_argument("--risk-signature", required=True, help="Risk signature from the preview.")
+    discard.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+
+    reconcile = subparsers.add_parser(
+        "reconcile-intent",
+        help="Reconcile one durable manual mutation intent by its stored MCP template.",
+    )
+    reconcile.add_argument("--intent-id", required=True)
+    reconcile.add_argument("--confirm-archive", action="store_true", help="Confirm the previewed local archive; never resubmit the order.")
+    reconcile.add_argument("--archive-digest", help="Archive digest returned by the read-only reconciliation preview.")
+    reconcile.add_argument("--language", choices=("zh", "en"), default=None)
+    reconcile.add_argument("--pretty", action="store_true")
 
     account_scan = subparsers.add_parser("account-scan", help="Review current account-level risk without an order preview.")
     account_scan.add_argument("--profile", required=True, help="Saved profile name.")
@@ -2351,11 +2942,25 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_confirm_order(args)
         if args.command == "confirm-tp-sl":
             return cmd_confirm_tp_sl(args)
+        if args.command == "confirm-mutation":
+            return cmd_confirm_mutation(args)
+        if args.command == "discard-preview":
+            return cmd_discard_preview(args)
+        if args.command == "reconcile-intent":
+            return cmd_reconcile_intent(args)
         if args.command == "account-scan":
             return cmd_account_scan(args)
         raise SystemExit(f"Unsupported command: {args.command}")
-    except AggregationInputError as exc:
-        _output_error(str(exc), bool(getattr(args, "pretty", False)))
+    except (McpReadCompatibilityError, McpTradeCompatibilityError) as exc:
+        _output_error(f"{exc.code}: {exc.message}", bool(getattr(args, "pretty", False)), code=exc.code)
+        return 1
+    except (AggregationInputError, IntentStateError) as exc:
+        code = (
+            exc.code
+            if args.command == "preview-order" and isinstance(exc, IntentStateError) and exc.code == "intent_conflict"
+            else None
+        )
+        _output_error(str(exc), bool(getattr(args, "pretty", False)), code=code)
         return 1
 
 

@@ -1,0 +1,5260 @@
+{
+  "schema_version": 1,
+  "mapping_version": "trader-mcp-capability-v2",
+  "authority": "Trader legacy endpoint compatibility mapping; MCP remains the typed tool and REST execution authority.",
+  "source_catalogs": {
+    "contract": "references/contract-api-definitions.json",
+    "spot": "references/spot-api-definitions.json",
+    "partner": "references/partner-api-definitions.json"
+  },
+  "verified_mcp_candidate": {
+    "official_repository": "https://github.com/weex-labs/weex-mcp",
+    "package_version": "0.1.0",
+    "tool_contract_version": "2",
+    "manifest_version": 2,
+    "source_commit": "7aa0d17415f1a634db2f3f2e67ccb8fc3290fc33",
+    "publication_status": "unpublished",
+    "distribution_sha256": {
+      "wheel": "1046c9e1c71beed25621bb50bf1ffd769de60783f5b171637829a9e797a0e086",
+      "sdist": "802854bb210fe029ebd273640a4b08a818ac64ab036fd5ee2d290205c56266ac"
+    },
+    "installed_files_sha256": {
+      "weex_mcp-0.1.0.dist-info/METADATA": "989978e969d174c4d0ede391a649c1089abd636949763af423d6091e0495fb34",
+      "weex_mcp-0.1.0.dist-info/WHEEL": "98e75747d0b7c0c568bfb71263c3d8f970b3a374a6996087bc642be5cb09a1aa",
+      "weex_mcp-0.1.0.dist-info/entry_points.txt": "8ef25d8ec863de94bf6faad751fa91b76b49f21557ef313b4e97e9ad319ad33e",
+      "weex_mcp/__init__.py": "fab23a6f0f8fc27f8ace462ba329ceddb4038172a0d37834259bb48a70b1c56e",
+      "weex_mcp/__main__.py": "a0553febad8d7fbc0045285b4c15b92b9c0fa89470518c9acbb9f1ea5faeb657",
+      "weex_mcp/_version.py": "f94613a4af2546ecdcc3d0445a47411f22624bfbe3be0d0fd3a5a8db1b3efaeb",
+      "weex_mcp/adapters/__init__.py": "171416c7190768cc65ee451f4af72fa6119a2bcf2ca224ea8d3653dfb4c28a90",
+      "weex_mcp/adapters/account.py": "748c124f3d4563433b1ab8de19e561fd91b5a2c16365a7403a12801d08545d3b",
+      "weex_mcp/adapters/broker_management.py": "3609e69ae9ae7cedf6ac5d2273e5b346e3b8622063caffca82149f28b8f5185c",
+      "weex_mcp/adapters/broker_oauth.py": "367a0d3dc1b80fce50aafe98da9465d51294abcd59de1c2b254e8a581f413e4f",
+      "weex_mcp/adapters/market.py": "ab4d34396f034f1a7a4ce5ef3db0f19fe84cde07600aafededfe386fdd796695",
+      "weex_mcp/adapters/partner.py": "9aaa1faa83bcce42c26ca09e0c643d3a1693c3416aaffb4e9fb68c1ed14a260c",
+      "weex_mcp/adapters/rest_errors.py": "5ba39c164d3ad8416913c558c07edf17ece579ac39c5d3165896381f4b270625",
+      "weex_mcp/adapters/trade_guard.py": "7a56d0522e976f9d35e68b8aff7980f6648a0075063a428586abd12fdad51913",
+      "weex_mcp/adapters/trade_rest.py": "d38c40cf6310d0d384360763d97d1401ea733d06ab64bd366f6ea576681ed78c",
+      "weex_mcp/adapters/wallet.py": "42c3d99d0c477374357e3f310455c342408c0e6b449821d238956dba4a048bb3",
+      "weex_mcp/asgi_app.py": "ea69b0f1d0630072079269d0982bd41b21c0707e8c31ce0c20b962027f1d6b6d",
+      "weex_mcp/audit.py": "a84645aa393ea8d38aa118401d2d0a3daa764104df2465441d4c308ce547b033",
+      "weex_mcp/broker.py": "3593e8d4d88f4a61836f058676960f1f059c112fc844db6f1de2eedec308b58c",
+      "weex_mcp/cloud.py": "ec53b9535a3ca2c8537f33b624fe8769c13a0494db346ab9367bd48b6a057032",
+      "weex_mcp/compatibility.py": "abece5ed554f07f80e12612ba6dab01ea8a97e2948f804732da683b21e3b2629",
+      "weex_mcp/execution_authorization.py": "92e597bd4edee6ac2362dd60ee1c1692d3d384dcc473131c64b0e98155c4c253",
+      "weex_mcp/http_app.py": "7fa57e17ca4489f43884ffeda022af69eb2dbe9d395e9b4e695b0df25c0a186d",
+      "weex_mcp/invocation_context.py": "1b8770b1904980b6f276fcdb4062341233e8c52cea005cc905bbe43328b5b5dc",
+      "weex_mcp/local.py": "54ce78494437bbb210f4c73e1d2b9d7cbd3e5594b2af4b8bf3103a90fb9f0813",
+      "weex_mcp/protocol.py": "5079ced66355d5dd0d802233bf19eec65947cd274b5758655490ec8564d11f27",
+      "weex_mcp/reconciliation.py": "5102886eb0646ea85d113bce1faf1eac3907ba0421b54d2c34017f99e37441e4",
+      "weex_mcp/request_description.py": "868b9fbbfe1f1b7fd00ab59d9c4f63694b8b357d26aff1accef84fdd6dea0132",
+      "weex_mcp/response.py": "fbe091968dcb75a9f66a1bc8255ca79047128d7bb18e20d514869574c0ebbf3c",
+      "weex_mcp/schema_validation.py": "8e3a48484cdc790518a5dcf69ce9b258e22a2a69120db7387f009b3421057f6d",
+      "weex_mcp/secret_provider.py": "730f74901dcddc7af1b75cf72b34aa998c8b7a9bd90ec1e66f75f4d6777763fa",
+      "weex_mcp/server.py": "b3b90bdc96132a7ae48bcd00d6bfd8e11ecd852d35c32eb0e5fb07d22bedd45b",
+      "weex_mcp/service.py": "7976463ad17142a10ada16a67b92b22c5c88d0ad5cbe0aa5bedf11d859a991ee",
+      "weex_mcp/settings.py": "095745862f53bfb757f7f0822f309a7d0c26d099aa8ccaeaa79e7c2cf62a8fce",
+      "weex_mcp/standalone.py": "0da3ea0b5a11d1348124d29f9f39a2bd24f2ce94db750f0f2425364ee912c158",
+      "weex_mcp/stdio_server.py": "cfbece202596cfae612d4f48ad5fc49eea1323a6ce1264d0240bb5a6141605d9",
+      "weex_mcp/tool_registry.py": "1f9df48b94bb3f1b7c19ed2a43884ab99bc7d8c0166eacb0305677ad8342f6ad",
+      "weex_mcp/tools/__init__.py": "e62ea4c283f2e39d43873fa4552d32630d109f236c61282f4494871bba20bb4f",
+      "weex_mcp/tools/account.py": "c20b056049263040a75b3defabb96579e0f0a031d3e10afb7a55665eec8a6e20",
+      "weex_mcp/tools/broker_management.py": "f7fddedc3fedc12fa29cdf14b701f1efd29b2c716d94a79ff35a6d0e269deb8d",
+      "weex_mcp/tools/broker_oauth.py": "f7f7903500b2a3b2b180974c6586a94d13e70ec1af8b26b23a3d45ca18c1c3a5",
+      "weex_mcp/tools/market.py": "ce8b5eb7c1c7f0f091a4232258a75281dcd1fcaa258c3b8591cfa302973c6f1c",
+      "weex_mcp/tools/partner.py": "6896f56f33a27bbe803ce42895a44d785ec6aced5ac5b75e63781ef31b9b358e",
+      "weex_mcp/tools/trade.py": "ffc738d1a122067da902a5a3bd1939923fba71a22deb477d008c218a94b4f798",
+      "weex_mcp/tools/wallet.py": "a86217e68a9b16aacd1389339387a87be9d0eab4239dd583eeeb759e7f35f5fe",
+      "weex_mcp/trade_execution.py": "4296f8dc3e043389537c4b0fa903ff716333f76cb0c1a3ed29b29deacf372f56"
+    },
+    "versions": {
+      "package": "0.1.0",
+      "tool_contract": "2",
+      "manifest": "2",
+      "output": "1",
+      "prepare": "1",
+      "request_description": "2",
+      "transport_meta": "1",
+      "grant": "2"
+    },
+    "boundary_contract_digest": "sha256:73194dd0b1892f6050ca073be009cfaab60b92da033cf08fc852a041320027a0",
+    "direct_tools_digest": "sha256:3a1bb1e3e1e042dbe1c63195608a490c48b7958a8590b99fdd0df5a7b6160f7a",
+    "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
+    "inventory_digest": "sha256:f1a5ce38131aceac8492a364a8d5154e18188c63ebbc8ffe00fdb20bbebf7877",
+    "matrix_digest": "sha256:dd4b579a7309561b431bac5b9ee96a904d3908ab79c51ea7117f4bf0d434c91b",
+    "source_catalog_digests": {
+      "contract": "sha256:2c462bfb7694dc252e7c90c676701dc0482de9724aca378fca4f662e8065aa93",
+      "spot": "sha256:e6835a8bdd983115c68e8a8afddf8e99461f7eb33a29bd15bd0a72e7712c516f",
+      "partner": "sha256:7b8d50443adbf5992587f827d0f99515810b3ef4a6d829cf4e1b81021c321082"
+    },
+    "compatibility_profiles": [
+      {
+        "runtime_profile": "embedded",
+        "trade_enabled": false,
+        "wallet_enabled": false,
+        "tool_count": 32,
+        "tool_set_digest": "sha256:d64b85d412ed7a8839a0c8568e1b31a61a78a378e2ea08b7ec59a36441466620",
+        "schema_digest": "sha256:b0d23f4e1621b3a0224bdb99bf168a84714d7658be332e9cd10b08f678199ef1",
+        "manifest_digest": "sha256:9607006c7b1e121386603af2d9832d8fe7b7f15457b2e0cc792784b1c87e19ef",
+        "boundary_static_manifest_digest": "sha256:a7a44c7367d1c487c989793afe339864866875e63f025972c490cf65d43f9e46"
+      },
+      {
+        "runtime_profile": "embedded",
+        "trade_enabled": false,
+        "wallet_enabled": true,
+        "tool_count": 33,
+        "tool_set_digest": "sha256:e23770e56c7f242450f94ab6f121d6203e4cb3b56723d9d700f289acd2bd1774",
+        "schema_digest": "sha256:7133d7d763727ca28965a26caf5b071cf81c878a44254d78e5737d206ff0e01e",
+        "manifest_digest": "sha256:a84400a161fae8ac74850ce5d85e2871bddfa422def26377f3728e35f18e7578",
+        "boundary_static_manifest_digest": "sha256:a2b1377376380e742c5212be0cb5145a41669cf501b2862f782678630652b914"
+      },
+      {
+        "runtime_profile": "embedded",
+        "trade_enabled": true,
+        "wallet_enabled": false,
+        "tool_count": 46,
+        "tool_set_digest": "sha256:17af3a61db237808d32c1ed6b108da95838bc6930556fbf95ff1bd6fc44cc869",
+        "schema_digest": "sha256:19af33ab193953261922844ff9521378720f4b3307265061c064dd0fa9c75127",
+        "manifest_digest": "sha256:64ff47697e46b23e3872ef6043c7346501449a25c94cee7b9b3083fa170723c9",
+        "boundary_static_manifest_digest": "sha256:e0bb5f37e8a27074a85dc86b905b9b086164fe5e1066b44ab4f24db38945d1ae"
+      },
+      {
+        "runtime_profile": "embedded",
+        "trade_enabled": true,
+        "wallet_enabled": true,
+        "tool_count": 47,
+        "tool_set_digest": "sha256:9a42a97b570fefee183285d3a783217ec4010deb5a07581d3c7eff62035f3c9f",
+        "schema_digest": "sha256:69f45ccc36204a5b66b4c4cb6a203a094fe4c3d13750f9e9789675839444d82c",
+        "manifest_digest": "sha256:f03b51e1289e72184384c8924f8b605f7600b5af3d49a92a3a640ded490d559c",
+        "boundary_static_manifest_digest": "sha256:fcb8cf6d92aa4f1cdee6d9171020b41538c382eb26b0bf05b24ecab6db85a08f"
+      }
+    ]
+  },
+  "shared_policies": {
+    "request_fields": {
+      "name": "catalog_exact_decision_v1",
+      "rule": "Every query_fields/body_fields entry must have one explicit map/default/forbid/fanout decision.",
+      "scalar_encoding": "finite_json_number_to_canonical_string_v1"
+    },
+    "response": {
+      "raw_policy": "typed_compat_serializer",
+      "http_status_policy": "compat_serializer_only"
+    },
+    "dry_run": {
+      "owner": "mcp_core_library",
+      "network": false,
+      "exposed_products": [
+        "contract",
+        "spot"
+      ]
+    },
+    "errors": {
+      "name": "typed_fail_closed_v1",
+      "fail_closed": true
+    }
+  },
+  "compatibility_gates": {
+    "t5_read": {
+      "status": "golden_verified",
+      "contract_operations": 31,
+      "spot_operations": 20,
+      "operation_matrix_sha256": "ded98daca7d0000ec0397cd04c1cdb897339b727de1aad2a54d4c739eadfa99b",
+      "test": "tests/test_weex_mcp_read_compat.py",
+      "direct_rest_fallback": false
+    },
+    "t6_manual_trade": {
+      "status": "golden_verified",
+      "contract_operations": 16,
+      "spot_operations": 5,
+      "operation_matrix_sha256": "d707c666dda2bbe315e68319b336bedd79505f5f76ca2a8758182e446762ff24",
+      "test": "tests/test_weex_mcp_trade_compat.py",
+      "direct_rest_fallback": false,
+      "delegated_authorization": false
+    },
+    "t7_partner_read": {
+      "status": "golden_verified",
+      "operations": 7,
+      "operation_matrix_sha256": "9d5097561b53a1c87614f047bd4e449eb967a88ff7da41ff0b9b10c0548fbdcc",
+      "test": "tests/test_weex_mcp_partner_compat.py",
+      "direct_rest_fallback": false,
+      "automatic_retry": false
+    },
+    "t8_auto_delegated": {
+      "status": "golden_verified",
+      "operations": 6,
+      "manual_trade_matrix_sha256": "d707c666dda2bbe315e68319b336bedd79505f5f76ca2a8758182e446762ff24",
+      "tests": [
+        "tests/test_weex_mcp_auto_trade.py",
+        "tests/test_weex_auto_delegated_state.py"
+      ],
+      "direct_rest_fallback": false,
+      "monitor_delegated_authorization": false
+    }
+  },
+  "inventory_counts": {
+    "contract": 47,
+    "spot": 25,
+    "partner": 7,
+    "total": 79
+  },
+  "capabilities": [
+    {
+      "legacy_key": "account.adjust_position_margin_trade",
+      "product": "contract",
+      "method": "POST",
+      "path": "/capi/v3/account/positionMargin",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "isolatedPositionId",
+        "amount",
+        "type"
+      ],
+      "field_decisions": {
+        "isolatedPositionId": {
+          "decision": "map",
+          "target": "isolated_position_id",
+          "source": "catalog"
+        },
+        "amount": {
+          "decision": "map",
+          "target": "amount",
+          "source": "catalog"
+        },
+        "type": {
+          "decision": "map",
+          "target": "adjustment",
+          "source": "catalog",
+          "value_transform": "position_margin_adjustment_v1"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_position_margin",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_position_margin",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "account.change_margin_mode_trade",
+      "product": "contract",
+      "method": "POST",
+      "path": "/capi/v3/account/marginType",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "symbol",
+        "marginType",
+        "separatedType"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "marginType": {
+          "decision": "map",
+          "target": "margin_mode",
+          "source": "catalog",
+          "value_transform": "margin_mode_v1"
+        },
+        "separatedType": {
+          "decision": "map",
+          "target": "separated_type",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_margin_mode",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_margin_mode",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "account.get_account_balance",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/account/balance",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [],
+      "field_decisions": {},
+      "target": {
+        "tool": "account_get_balance",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "account.get_account_config",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/account/accountConfig",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [],
+      "field_decisions": {},
+      "target": {
+        "tool": "account_get_config",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "account.get_all_positions",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/account/position/allPosition",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [],
+      "field_decisions": {},
+      "target": {
+        "tool": "account_get_positions",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "account.get_commission_rate",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/account/commissionRate",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_commission_rate",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "account.get_contract_bills",
+      "product": "contract",
+      "method": "POST",
+      "path": "/capi/v3/account/income",
+      "auth": "USER_DATA",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "asset",
+        "symbol",
+        "incomeType",
+        "startTime",
+        "endTime",
+        "limit",
+        "nextKeyId",
+        "nextKeyTime"
+      ],
+      "field_decisions": {
+        "asset": {
+          "decision": "map",
+          "target": "asset",
+          "source": "catalog"
+        },
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "incomeType": {
+          "decision": "map",
+          "target": "income_type",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        },
+        "nextKeyId": {
+          "decision": "map",
+          "target": "next_key_id",
+          "source": "catalog"
+        },
+        "nextKeyTime": {
+          "decision": "map",
+          "target": "next_key_time",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_bills",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live",
+          "bill_type": "income"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "account.get_single_position",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/account/position/singlePosition",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_position",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "missing_endpoint",
+        "status": "tool_extension_required",
+        "source": "references/contract-api-definitions.json",
+        "implementation_status": "implemented_in_candidate",
+        "source_commit": "02d51ddfebf51e96d3f7c2631e3d14712ac213a0",
+        "package_version": "0.2.0",
+        "tool_contract_version": "1"
+      }
+    },
+    {
+      "legacy_key": "account.get_symbol_config",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/account/symbolConfig",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_symbol_config",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "account.modify_auto_append_margin_trade",
+      "product": "contract",
+      "method": "POST",
+      "path": "/capi/v3/account/modifyAutoAppendMargin",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "positionId",
+        "autoAppendMargin"
+      ],
+      "field_decisions": {
+        "positionId": {
+          "decision": "map",
+          "target": "position_id",
+          "source": "catalog"
+        },
+        "autoAppendMargin": {
+          "decision": "map",
+          "target": "enabled",
+          "source": "catalog",
+          "value_transform": "strict_boolean_v1"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_auto_append_margin",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_auto_append_margin",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "account.update_leverage_trade",
+      "product": "contract",
+      "method": "POST",
+      "path": "/capi/v3/account/leverage",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "symbol",
+        "marginType",
+        "crossLeverage",
+        "isolatedLongLeverage",
+        "isolatedShortLeverage"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "marginType": {
+          "decision": "map",
+          "target": "margin_mode",
+          "source": "catalog",
+          "value_transform": "margin_mode_v1"
+        },
+        "crossLeverage": {
+          "decision": "map",
+          "target": "cross_leverage",
+          "source": "catalog"
+        },
+        "isolatedLongLeverage": {
+          "decision": "map",
+          "target": "isolated_long_leverage",
+          "source": "catalog"
+        },
+        "isolatedShortLeverage": {
+          "decision": "map",
+          "target": "isolated_short_leverage",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_leverage",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_leverage",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "tool_extension_required",
+        "source": "references/contract-api-definitions.json",
+        "implementation_status": "implemented_in_candidate",
+        "source_commit": "02d51ddfebf51e96d3f7c2631e3d14712ac213a0",
+        "package_version": "0.2.0",
+        "tool_contract_version": "1"
+      }
+    },
+    {
+      "legacy_key": "market.get_api_trading_symbols",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/apiTradingSymbols",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [],
+      "field_decisions": {},
+      "target": {
+        "tool": "market_get_catalog",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "catalog": "symbols"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "market.get_book_ticker",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/ticker/bookTicker",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_book_ticker",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "market.get_contract_info",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/exchangeInfo",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_exchange_info",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "market.get_current_funding_rate",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/premiumIndex",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_funding_rate",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "mode": "current"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "market.get_depth_data",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/depth",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "limit"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_depth",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "market.get_funding_rate_history",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/fundingRate",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_funding_rate",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "mode": "history"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "market.get_history_klines",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/historyKlines",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "interval",
+        "startTime",
+        "endTime",
+        "limit",
+        "priceType"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "interval": {
+          "decision": "map",
+          "target": "interval",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        },
+        "priceType": {
+          "decision": "map",
+          "target": "price_type",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_advanced_klines",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "kind": "history"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "market.get_index_price_klines",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/indexPriceKlines",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "interval",
+        "limit"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "interval": {
+          "decision": "map",
+          "target": "interval",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_advanced_klines",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "kind": "index"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "market.get_klines",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/klines",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "interval",
+        "limit"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "interval": {
+          "decision": "map",
+          "target": "interval",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_klines",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "market.get_mark_price_klines",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/markPriceKlines",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "interval",
+        "limit"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "interval": {
+          "decision": "map",
+          "target": "interval",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_advanced_klines",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "kind": "mark"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "market.get_open_interest",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/openInterest",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_open_interest",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "market.get_recent_trades",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/trades",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "limit"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_recent_trades",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "market.get_server_time",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/time",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [],
+      "field_decisions": {},
+      "target": {
+        "tool": "market_get_server_time",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "missing_endpoint",
+        "status": "tool_extension_required",
+        "source": "references/contract-api-definitions.json",
+        "implementation_status": "implemented_in_candidate",
+        "source_commit": "02d51ddfebf51e96d3f7c2631e3d14712ac213a0",
+        "package_version": "0.2.0",
+        "tool_contract_version": "1"
+      }
+    },
+    {
+      "legacy_key": "market.get_symbol_price",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/symbolPrice",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "priceType"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "priceType": {
+          "decision": "map",
+          "target": "price_type",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_symbol_price",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "market.get_ticker24h",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/market/ticker/24hr",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_ticker_24h",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "partner.get-affiliate-commission",
+      "product": "partner",
+      "method": "GET",
+      "path": "/api/v3/rebate/affiliate/getAffiliateCommission",
+      "weight": 20,
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "uid",
+        "startTime",
+        "endTime",
+        "coin",
+        "productType",
+        "page",
+        "pageSize"
+      ],
+      "field_decisions": {
+        "uid": {
+          "decision": "map",
+          "target": "uid",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "coin": {
+          "decision": "map",
+          "target": "coin",
+          "source": "catalog"
+        },
+        "productType": {
+          "decision": "map",
+          "target": "product_type",
+          "source": "catalog"
+        },
+        "page": {
+          "decision": "map",
+          "target": "page",
+          "source": "catalog"
+        },
+        "pageSize": {
+          "decision": "map",
+          "target": "page_size",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "partner_get_affiliate_commission",
+        "variant": "read",
+        "fixed_arguments": {},
+        "hosts": [
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "partner_envelope",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "not_exposed",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "missing_endpoint",
+        "status": "tool_extension_required",
+        "source": "references/partner-api-definitions.json",
+        "implementation_status": "implemented_in_candidate",
+        "source_commit": "02d51ddfebf51e96d3f7c2631e3d14712ac213a0",
+        "package_version": "0.2.0",
+        "tool_contract_version": "1"
+      }
+    },
+    {
+      "legacy_key": "partner.get-affiliate-uids",
+      "product": "partner",
+      "method": "GET",
+      "path": "/api/v3/rebate/affiliate/getAffiliateUIDs",
+      "weight": 20,
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "uid",
+        "startTime",
+        "endTime",
+        "page",
+        "pageSize"
+      ],
+      "field_decisions": {
+        "uid": {
+          "decision": "map",
+          "target": "uid",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "page": {
+          "decision": "map",
+          "target": "page",
+          "source": "catalog"
+        },
+        "pageSize": {
+          "decision": "map",
+          "target": "page_size",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "partner_get_affiliate_uids",
+        "variant": "read",
+        "fixed_arguments": {},
+        "hosts": [
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "partner_envelope",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "not_exposed",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "missing_endpoint",
+        "status": "tool_extension_required",
+        "source": "references/partner-api-definitions.json",
+        "implementation_status": "implemented_in_candidate",
+        "source_commit": "02d51ddfebf51e96d3f7c2631e3d14712ac213a0",
+        "package_version": "0.2.0",
+        "tool_contract_version": "1"
+      }
+    },
+    {
+      "legacy_key": "partner.get-channel-user-trade-and-asset",
+      "product": "partner",
+      "method": "GET",
+      "path": "/api/v3/rebate/affiliate/getChannelUserTradeAndAsset",
+      "weight": 20,
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "uid",
+        "startTime",
+        "endTime",
+        "page",
+        "pageSize"
+      ],
+      "field_decisions": {
+        "uid": {
+          "decision": "map",
+          "target": "uid",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "page": {
+          "decision": "map",
+          "target": "page",
+          "source": "catalog"
+        },
+        "pageSize": {
+          "decision": "map",
+          "target": "page_size",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "partner_get_channel_user_trade_and_asset",
+        "variant": "read",
+        "fixed_arguments": {},
+        "hosts": [
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "partner_envelope",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "not_exposed",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "missing_endpoint",
+        "status": "tool_extension_required",
+        "source": "references/partner-api-definitions.json",
+        "implementation_status": "implemented_in_candidate",
+        "source_commit": "02d51ddfebf51e96d3f7c2631e3d14712ac213a0",
+        "package_version": "0.2.0",
+        "tool_contract_version": "1"
+      }
+    },
+    {
+      "legacy_key": "partner.get-referral-assets",
+      "product": "partner",
+      "method": "GET",
+      "path": "/api/v3/agency/getAssert",
+      "weight": 10,
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "userId",
+        "startTime",
+        "endTime"
+      ],
+      "field_decisions": {
+        "userId": {
+          "decision": "map",
+          "target": "user_id",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "partner_get_referral_assets",
+        "variant": "read",
+        "fixed_arguments": {},
+        "hosts": [
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "partner_envelope",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "not_exposed",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "missing_endpoint",
+        "status": "tool_extension_required",
+        "source": "references/partner-api-definitions.json",
+        "implementation_status": "implemented_in_candidate",
+        "source_commit": "02d51ddfebf51e96d3f7c2631e3d14712ac213a0",
+        "package_version": "0.2.0",
+        "tool_contract_version": "1"
+      }
+    },
+    {
+      "legacy_key": "partner.get-referral-deal-data",
+      "product": "partner",
+      "method": "GET",
+      "path": "/api/v3/agency/getDealData",
+      "weight": 10,
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "userIds",
+        "startTime",
+        "endTime"
+      ],
+      "field_decisions": {
+        "userIds": {
+          "decision": "map",
+          "target": "user_ids",
+          "source": "catalog",
+          "value_transform": "comma_or_array_string_list_v1"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "partner_get_referral_deal_data",
+        "variant": "read",
+        "fixed_arguments": {},
+        "hosts": [
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "partner_envelope",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "not_exposed",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "missing_endpoint",
+        "status": "tool_extension_required",
+        "source": "references/partner-api-definitions.json",
+        "implementation_status": "implemented_in_candidate",
+        "source_commit": "02d51ddfebf51e96d3f7c2631e3d14712ac213a0",
+        "package_version": "0.2.0",
+        "tool_contract_version": "1"
+      }
+    },
+    {
+      "legacy_key": "partner.query-sub-channel-transactions",
+      "product": "partner",
+      "method": "POST",
+      "path": "/api/v3/rebate/affiliate/querySubChannelTransactions",
+      "weight": 10,
+      "auth": "USER_DATA",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "subUid",
+        "startTime",
+        "endTime",
+        "productType",
+        "pageNum",
+        "pageSize"
+      ],
+      "field_decisions": {
+        "subUid": {
+          "decision": "map",
+          "target": "sub_uid",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "productType": {
+          "decision": "map",
+          "target": "product_type",
+          "source": "catalog"
+        },
+        "pageNum": {
+          "decision": "map",
+          "target": "page_num",
+          "source": "catalog"
+        },
+        "pageSize": {
+          "decision": "map",
+          "target": "page_size",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "partner_query_sub_channel_transactions",
+        "variant": "read",
+        "fixed_arguments": {},
+        "hosts": [
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "partner_envelope",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "not_exposed",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "missing_endpoint",
+        "status": "tool_extension_required",
+        "source": "references/partner-api-definitions.json",
+        "implementation_status": "implemented_in_candidate",
+        "source_commit": "02d51ddfebf51e96d3f7c2631e3d14712ac213a0",
+        "package_version": "0.2.0",
+        "tool_contract_version": "1"
+      }
+    },
+    {
+      "legacy_key": "partner.verify-referrals",
+      "product": "partner",
+      "method": "GET",
+      "path": "/api/v3/agency/verifyReferrals",
+      "weight": 10,
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "userIds"
+      ],
+      "field_decisions": {
+        "userIds": {
+          "decision": "map",
+          "target": "user_ids",
+          "source": "catalog",
+          "value_transform": "comma_or_array_unique_string_list_v1"
+        }
+      },
+      "target": {
+        "tool": "partner_verify_referrals",
+        "variant": "read",
+        "fixed_arguments": {},
+        "hosts": [
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "partner_envelope",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "not_exposed",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "missing_endpoint",
+        "status": "tool_extension_required",
+        "source": "references/partner-api-definitions.json",
+        "implementation_status": "implemented_in_candidate",
+        "source_commit": "02d51ddfebf51e96d3f7c2631e3d14712ac213a0",
+        "package_version": "0.2.0",
+        "tool_contract_version": "1"
+      }
+    },
+    {
+      "legacy_key": "sim.account.get_account_balance",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/sim/balance",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [],
+      "field_decisions": {},
+      "target": {
+        "tool": "account_get_balance",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "demo"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "sim.account.get_all_positions",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/sim/position/allPosition",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [],
+      "field_decisions": {},
+      "target": {
+        "tool": "account_get_positions",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "demo"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "sim.transaction.get_order_history",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/sim/order/history",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "limit",
+        "startTime",
+        "endTime",
+        "page"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "page": {
+          "decision": "map",
+          "target": "page",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_orders",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "demo",
+          "status": "history"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "sim.transaction.place_order",
+      "product": "contract",
+      "method": "POST",
+      "path": "/capi/v3/sim/order",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "symbol",
+        "side",
+        "positionSide",
+        "type",
+        "timeInForce",
+        "quantity",
+        "price",
+        "newClientOrderId",
+        "tpTriggerPrice",
+        "slTriggerPrice",
+        "TpWorkingType",
+        "SlWorkingType"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "side": {
+          "decision": "map",
+          "target": "side",
+          "source": "catalog"
+        },
+        "positionSide": {
+          "decision": "map",
+          "target": "position_side",
+          "source": "catalog"
+        },
+        "type": {
+          "decision": "map",
+          "target": "order_type",
+          "source": "catalog"
+        },
+        "timeInForce": {
+          "decision": "map",
+          "target": "time_in_force",
+          "source": "catalog"
+        },
+        "quantity": {
+          "decision": "map",
+          "target": "quantity",
+          "source": "catalog"
+        },
+        "price": {
+          "decision": "map",
+          "target": "price",
+          "source": "catalog"
+        },
+        "newClientOrderId": {
+          "decision": "map",
+          "target": "client_order_id",
+          "source": "catalog"
+        },
+        "tpTriggerPrice": {
+          "decision": "map",
+          "target": "tp_trigger_price",
+          "source": "catalog"
+        },
+        "slTriggerPrice": {
+          "decision": "map",
+          "target": "sl_trigger_price",
+          "source": "catalog"
+        },
+        "TpWorkingType": {
+          "decision": "map",
+          "target": "tp_working_type",
+          "source": "catalog"
+        },
+        "SlWorkingType": {
+          "decision": "map",
+          "target": "sl_working_type",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_order",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "demo"
+        },
+        "confirm_tool": "trade_confirm_order",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.account.get_account_balance",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/account",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [],
+      "field_decisions": {},
+      "target": {
+        "tool": "account_get_balance",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot",
+          "trading_mode": "live"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.account.get_bill_records",
+      "product": "spot",
+      "method": "POST",
+      "path": "/api/v3/account/bills",
+      "auth": "USER_DATA",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "coinId",
+        "bizType",
+        "after",
+        "before",
+        "limit"
+      ],
+      "field_decisions": {
+        "coinId": {
+          "decision": "map",
+          "target": "coin_id",
+          "source": "catalog"
+        },
+        "bizType": {
+          "decision": "map",
+          "target": "biz_type",
+          "source": "catalog"
+        },
+        "after": {
+          "decision": "map",
+          "target": "after",
+          "source": "catalog"
+        },
+        "before": {
+          "decision": "map",
+          "target": "before",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_bills",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot",
+          "trading_mode": "live",
+          "bill_type": "account"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.account.get_fund_bill_records",
+      "product": "spot",
+      "method": "POST",
+      "path": "/api/v3/account/fundingBills",
+      "auth": "USER_DATA",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "coinId",
+        "bizType",
+        "startTime",
+        "endTime",
+        "pageIndex",
+        "pageSize"
+      ],
+      "field_decisions": {
+        "coinId": {
+          "decision": "map",
+          "target": "coin_id",
+          "source": "catalog"
+        },
+        "bizType": {
+          "decision": "map",
+          "target": "biz_type",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "pageIndex": {
+          "decision": "map",
+          "target": "page",
+          "source": "catalog"
+        },
+        "pageSize": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_bills",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot",
+          "trading_mode": "live",
+          "bill_type": "funding"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.account.transfer_records",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/account/transferRecords",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "coinId",
+        "fromType",
+        "limit",
+        "after",
+        "before"
+      ],
+      "field_decisions": {
+        "coinId": {
+          "decision": "map",
+          "target": "coin_id",
+          "source": "catalog"
+        },
+        "fromType": {
+          "decision": "map",
+          "target": "from_type",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        },
+        "after": {
+          "decision": "map",
+          "target": "after",
+          "source": "catalog"
+        },
+        "before": {
+          "decision": "map",
+          "target": "before",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_transfer_records",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot",
+          "trading_mode": "live"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.config.currency_info",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/coins",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [],
+      "field_decisions": {},
+      "target": {
+        "tool": "market_get_catalog",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot",
+          "catalog": "coins"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.config.get_api_trading_symbols",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/apiTradingSymbols",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [],
+      "field_decisions": {},
+      "target": {
+        "tool": "market_get_catalog",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot",
+          "catalog": "symbols"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.config.get_product_info",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/exchangeInfo",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "symbols",
+        "symbolStatus"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "symbols": {
+          "decision": "map",
+          "target": "symbols",
+          "source": "catalog"
+        },
+        "symbolStatus": {
+          "decision": "map",
+          "target": "symbol_status",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_exchange_info",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "tool_extension_required",
+        "source": "references/spot-api-definitions.json",
+        "implementation_status": "implemented_in_candidate",
+        "source_commit": "02d51ddfebf51e96d3f7c2631e3d14712ac213a0",
+        "package_version": "0.2.0",
+        "tool_contract_version": "1"
+      }
+    },
+    {
+      "legacy_key": "spot.config.get_server_time",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/time",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [],
+      "field_decisions": {},
+      "target": {
+        "tool": "market_get_server_time",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "missing_endpoint",
+        "status": "tool_extension_required",
+        "source": "references/spot-api-definitions.json",
+        "implementation_status": "implemented_in_candidate",
+        "source_commit": "02d51ddfebf51e96d3f7c2631e3d14712ac213a0",
+        "package_version": "0.2.0",
+        "tool_contract_version": "1"
+      }
+    },
+    {
+      "legacy_key": "spot.config.ping",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/ping",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [],
+      "field_decisions": {},
+      "target": {
+        "tool": "market_ping",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "missing_endpoint",
+        "status": "tool_extension_required",
+        "source": "references/spot-api-definitions.json",
+        "implementation_status": "implemented_in_candidate",
+        "source_commit": "02d51ddfebf51e96d3f7c2631e3d14712ac213a0",
+        "package_version": "0.2.0",
+        "tool_contract_version": "1"
+      }
+    },
+    {
+      "legacy_key": "spot.market.get_all_ticker_info",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/market/ticker/24hr",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "symbols"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "symbols": {
+          "decision": "map",
+          "target": "symbols",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_ticker_24h",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "conditional_object_or_array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.market.get_book_ticker",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/market/ticker/bookTicker",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "symbols"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "symbols": {
+          "decision": "map",
+          "target": "symbols",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_book_ticker",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "conditional_object_or_array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.market.get_depth_data",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/market/depth",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "limit"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_depth",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.market.get_k_line_data",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/market/klines",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "interval"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "interval": {
+          "decision": "map",
+          "target": "interval",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_klines",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.market.get_ticker_info",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/market/ticker/price",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "symbols"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "symbols": {
+          "decision": "map",
+          "target": "symbols",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_symbol_price",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "conditional_object_or_array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "tool_extension_required",
+        "source": "references/spot-api-definitions.json",
+        "implementation_status": "implemented_in_candidate",
+        "source_commit": "02d51ddfebf51e96d3f7c2631e3d14712ac213a0",
+        "package_version": "0.2.0",
+        "tool_contract_version": "1"
+      }
+    },
+    {
+      "legacy_key": "spot.market.get_trade_data",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/market/trades",
+      "auth": "NONE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "limit"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "market_get_recent_trades",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "NONE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.order.bulk_cancel",
+      "product": "spot",
+      "method": "DELETE",
+      "path": "/api/v3/order/batch",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "orderIds",
+        "origClientOrderIds"
+      ],
+      "field_decisions": {
+        "orderIds": {
+          "decision": "map",
+          "target": "order_ids",
+          "source": "catalog",
+          "value_transform": "canonical_string_list_v1"
+        },
+        "origClientOrderIds": {
+          "decision": "map",
+          "target": "client_order_ids",
+          "source": "catalog",
+          "value_transform": "canonical_string_list_v1"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_batch_cancel",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "spot",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_batch_cancel",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.order.bulk_order",
+      "product": "spot",
+      "method": "POST",
+      "path": "/api/v3/order/batch",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "symbol",
+        "orderList",
+        "orderList[].side",
+        "orderList[].type",
+        "orderList[].timeInForce",
+        "orderList[].quantity",
+        "orderList[].price",
+        "orderList[].newClientOrderId"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "fanout",
+          "target": "orders[].symbol",
+          "source": "catalog",
+          "fanout_scope": "single_batch_argument"
+        },
+        "orderList": {
+          "decision": "map",
+          "target": "orders",
+          "source": "catalog",
+          "value_transform": "spot_batch_orders_v1"
+        },
+        "orderList[].side": {
+          "decision": "map",
+          "target": "orders[].side",
+          "source": "catalog"
+        },
+        "orderList[].type": {
+          "decision": "map",
+          "target": "orders[].order_type",
+          "source": "catalog"
+        },
+        "orderList[].timeInForce": {
+          "decision": "map",
+          "target": "orders[].time_in_force",
+          "source": "catalog"
+        },
+        "orderList[].quantity": {
+          "decision": "map",
+          "target": "orders[].quantity",
+          "source": "catalog"
+        },
+        "orderList[].price": {
+          "decision": "map",
+          "target": "orders[].price",
+          "source": "catalog"
+        },
+        "orderList[].newClientOrderId": {
+          "decision": "map",
+          "target": "orders[].client_order_id",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_batch_order",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "spot",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_batch_order",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.order.cancel_order",
+      "product": "spot",
+      "method": "DELETE",
+      "path": "/api/v3/order",
+      "auth": "TRADE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "orderId",
+        "origClientOrderId"
+      ],
+      "field_decisions": {
+        "orderId": {
+          "decision": "map",
+          "target": "order_id",
+          "source": "catalog"
+        },
+        "origClientOrderId": {
+          "decision": "map",
+          "target": "client_order_id",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_cancel_order",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "spot",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_cancel_order",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.order.cancel_symbol_orders",
+      "product": "spot",
+      "method": "DELETE",
+      "path": "/api/v3/openOrders",
+      "auth": "TRADE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_cancel_scope",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "spot",
+          "trading_mode": "live",
+          "order_kind": "normal",
+          "scope": "symbol"
+        },
+        "confirm_tool": "trade_confirm_cancel_scope",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.order.history_orders",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/allOrders",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "orderId",
+        "startTime",
+        "endTime",
+        "limit",
+        "page"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "orderId": {
+          "decision": "map",
+          "target": "order_id",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        },
+        "page": {
+          "decision": "map",
+          "target": "page",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_orders",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot",
+          "trading_mode": "live",
+          "status": "history"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.order.order_details",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/order",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "orderId",
+        "origClientOrderId"
+      ],
+      "field_decisions": {
+        "orderId": {
+          "decision": "map",
+          "target": "order_id",
+          "source": "catalog"
+        },
+        "origClientOrderId": {
+          "decision": "map",
+          "target": "client_order_id",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_orders",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot",
+          "trading_mode": "live",
+          "status": "single"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.order.place_order",
+      "product": "spot",
+      "method": "POST",
+      "path": "/api/v3/order",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "symbol",
+        "side",
+        "type",
+        "timeInForce",
+        "quantity",
+        "price",
+        "newClientOrderId"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "side": {
+          "decision": "map",
+          "target": "side",
+          "source": "catalog"
+        },
+        "type": {
+          "decision": "map",
+          "target": "order_type",
+          "source": "catalog"
+        },
+        "timeInForce": {
+          "decision": "map",
+          "target": "time_in_force",
+          "source": "catalog"
+        },
+        "quantity": {
+          "decision": "map",
+          "target": "quantity",
+          "source": "catalog"
+        },
+        "price": {
+          "decision": "map",
+          "target": "price",
+          "source": "catalog"
+        },
+        "newClientOrderId": {
+          "decision": "map",
+          "target": "client_order_id",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_order",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "spot",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_order",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.order.transaction_details",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/myTrades",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "orderId",
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "orderId": {
+          "decision": "map",
+          "target": "order_id",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_trades",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot",
+          "trading_mode": "live"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.order.unfinished_orders",
+      "product": "spot",
+      "method": "GET",
+      "path": "/api/v3/openOrders",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_orders",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot",
+          "trading_mode": "live",
+          "status": "open"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "spot.tax.get_spot_account_record",
+      "product": "spot",
+      "method": "POST",
+      "path": "/api/v3/tax/income",
+      "auth": "USER_DATA",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "coin",
+        "bizType",
+        "month",
+        "limit",
+        "page"
+      ],
+      "field_decisions": {
+        "coin": {
+          "decision": "map",
+          "target": "asset",
+          "source": "catalog"
+        },
+        "bizType": {
+          "decision": "map",
+          "target": "biz_type",
+          "source": "catalog"
+        },
+        "month": {
+          "decision": "map",
+          "target": "month",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        },
+        "page": {
+          "decision": "map",
+          "target": "page",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_bills",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "spot",
+          "trading_mode": "live",
+          "bill_type": "tax"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/spot-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.cancel_all_orders",
+      "product": "contract",
+      "method": "DELETE",
+      "path": "/capi/v3/allOpenOrders",
+      "auth": "TRADE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_cancel_scope",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live",
+          "order_kind": "normal"
+        },
+        "derived_arguments": {
+          "scope": {
+            "rule": "symbol_or_all_v1",
+            "empty_scope": "all_with_explicit_confirmation"
+          }
+        },
+        "confirm_tool": "trade_confirm_cancel_scope",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.cancel_all_pending_orders",
+      "product": "contract",
+      "method": "DELETE",
+      "path": "/capi/v3/algoOpenOrders",
+      "auth": "TRADE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_cancel_scope",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live",
+          "order_kind": "conditional"
+        },
+        "derived_arguments": {
+          "scope": {
+            "rule": "symbol_or_all_v1",
+            "empty_scope": "all_with_explicit_confirmation"
+          }
+        },
+        "confirm_tool": "trade_confirm_cancel_scope",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.cancel_order",
+      "product": "contract",
+      "method": "DELETE",
+      "path": "/capi/v3/order",
+      "auth": "TRADE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "orderId",
+        "origClientOrderId"
+      ],
+      "field_decisions": {
+        "orderId": {
+          "decision": "map",
+          "target": "order_id",
+          "source": "catalog"
+        },
+        "origClientOrderId": {
+          "decision": "map",
+          "target": "client_order_id",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_cancel_order",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_cancel_order",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.cancel_orders_batch",
+      "product": "contract",
+      "method": "DELETE",
+      "path": "/capi/v3/batchOrders",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "orderIdList",
+        "origClientOrderIdList"
+      ],
+      "field_decisions": {
+        "orderIdList": {
+          "decision": "map",
+          "target": "order_ids",
+          "source": "catalog",
+          "value_transform": "canonical_string_list_v1"
+        },
+        "origClientOrderIdList": {
+          "decision": "map",
+          "target": "client_order_ids",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_batch_cancel",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_batch_cancel",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.cancel_pending_order",
+      "product": "contract",
+      "method": "DELETE",
+      "path": "/capi/v3/algoOrder",
+      "auth": "TRADE",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "orderId"
+      ],
+      "field_decisions": {
+        "orderId": {
+          "decision": "map",
+          "target": "order_id",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_conditional_cancel",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_conditional_cancel",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.close_positions",
+      "product": "contract",
+      "method": "POST",
+      "path": "/capi/v3/closePositions",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "symbol",
+        "positionId"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "positionId": {
+          "decision": "map",
+          "target": "position_id",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_close_positions",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_close_positions",
+        "derived_arguments": {
+          "scope": {
+            "rule": "position_symbol_or_all_v1",
+            "empty_scope": "all_with_explicit_confirmation"
+          }
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.get_current_order_status",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/openOrders",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "orderId",
+        "startTime",
+        "endTime",
+        "limit",
+        "page"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "orderId": {
+          "decision": "map",
+          "target": "order_id",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        },
+        "page": {
+          "decision": "map",
+          "target": "page",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_orders",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live",
+          "status": "open"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.get_current_pending_orders",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/openAlgoOrders",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "startTime",
+        "endTime",
+        "page",
+        "limit"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "page": {
+          "decision": "map",
+          "target": "page",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_conditional_orders",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live",
+          "status": "open"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.get_historical_pending_orders",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/allAlgoOrders",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_conditional_orders",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live",
+          "status": "history"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.get_order_history",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/order/history",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "limit",
+        "startTime",
+        "endTime",
+        "page"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "page": {
+          "decision": "map",
+          "target": "page",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_orders",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live",
+          "status": "history"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.get_single_order_info",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/order",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "orderId"
+      ],
+      "field_decisions": {
+        "orderId": {
+          "decision": "map",
+          "target": "order_id",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_orders",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live",
+          "status": "single"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.get_trade_details",
+      "product": "contract",
+      "method": "GET",
+      "path": "/capi/v3/userTrades",
+      "auth": "USER_DATA",
+      "request_transport": "query",
+      "catalog_request_fields": [
+        "symbol",
+        "orderId",
+        "startTime",
+        "endTime",
+        "limit"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "orderId": {
+          "decision": "map",
+          "target": "order_id",
+          "source": "catalog"
+        },
+        "startTime": {
+          "decision": "map",
+          "target": "start_time",
+          "source": "catalog"
+        },
+        "endTime": {
+          "decision": "map",
+          "target": "end_time",
+          "source": "catalog"
+        },
+        "limit": {
+          "decision": "map",
+          "target": "limit",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "account_get_trades",
+        "variant": "read",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "USER_DATA"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.modify_tp_sl_order",
+      "product": "contract",
+      "method": "POST",
+      "path": "/capi/v3/modifyTpSlOrder",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "orderId",
+        "triggerPrice",
+        "executePrice",
+        "triggerPriceType"
+      ],
+      "field_decisions": {
+        "orderId": {
+          "decision": "map",
+          "target": "order_id",
+          "source": "catalog"
+        },
+        "triggerPrice": {
+          "decision": "map",
+          "target": "trigger_price",
+          "source": "catalog"
+        },
+        "executePrice": {
+          "decision": "map",
+          "target": "execute_price",
+          "source": "catalog"
+        },
+        "triggerPriceType": {
+          "decision": "map",
+          "target": "trigger_price_type",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_tp_sl",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live",
+          "operation": "modify"
+        },
+        "confirm_tool": "trade_confirm_tp_sl",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.place_order",
+      "product": "contract",
+      "method": "POST",
+      "path": "/capi/v3/order",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "symbol",
+        "side",
+        "positionSide",
+        "type",
+        "timeInForce",
+        "quantity",
+        "price",
+        "newClientOrderId",
+        "tpTriggerPrice",
+        "slTriggerPrice",
+        "TpWorkingType",
+        "SlWorkingType"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "side": {
+          "decision": "map",
+          "target": "side",
+          "source": "catalog"
+        },
+        "positionSide": {
+          "decision": "map",
+          "target": "position_side",
+          "source": "catalog"
+        },
+        "type": {
+          "decision": "map",
+          "target": "order_type",
+          "source": "catalog"
+        },
+        "timeInForce": {
+          "decision": "map",
+          "target": "time_in_force",
+          "source": "catalog"
+        },
+        "quantity": {
+          "decision": "map",
+          "target": "quantity",
+          "source": "catalog"
+        },
+        "price": {
+          "decision": "map",
+          "target": "price",
+          "source": "catalog"
+        },
+        "newClientOrderId": {
+          "decision": "map",
+          "target": "client_order_id",
+          "source": "catalog"
+        },
+        "tpTriggerPrice": {
+          "decision": "map",
+          "target": "tp_trigger_price",
+          "source": "catalog"
+        },
+        "slTriggerPrice": {
+          "decision": "map",
+          "target": "sl_trigger_price",
+          "source": "catalog"
+        },
+        "TpWorkingType": {
+          "decision": "map",
+          "target": "tp_working_type",
+          "source": "catalog"
+        },
+        "SlWorkingType": {
+          "decision": "map",
+          "target": "sl_working_type",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_order",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_order",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.place_orders_batch",
+      "product": "contract",
+      "method": "POST",
+      "path": "/capi/v3/batchOrders",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "batchOrders"
+      ],
+      "field_decisions": {
+        "batchOrders": {
+          "decision": "map",
+          "target": "orders",
+          "source": "catalog",
+          "value_transform": "contract_batch_orders_v1"
+        }
+      },
+      "nested_field_decisions": {
+        "batchOrders": {
+          "batchOrders[].symbol": {
+            "decision": "map",
+            "target": "orders[].symbol",
+            "source": "catalog"
+          },
+          "batchOrders[].side": {
+            "decision": "map",
+            "target": "orders[].side",
+            "source": "catalog"
+          },
+          "batchOrders[].positionSide": {
+            "decision": "map",
+            "target": "orders[].position_side",
+            "source": "catalog"
+          },
+          "batchOrders[].type": {
+            "decision": "map",
+            "target": "orders[].order_type",
+            "source": "catalog"
+          },
+          "batchOrders[].timeInForce": {
+            "decision": "map",
+            "target": "orders[].time_in_force",
+            "source": "catalog"
+          },
+          "batchOrders[].quantity": {
+            "decision": "map",
+            "target": "orders[].quantity",
+            "source": "catalog"
+          },
+          "batchOrders[].price": {
+            "decision": "map",
+            "target": "orders[].price",
+            "source": "catalog"
+          },
+          "batchOrders[].newClientOrderId": {
+            "decision": "map",
+            "target": "orders[].client_order_id",
+            "source": "catalog"
+          },
+          "batchOrders[].tpTriggerPrice": {
+            "decision": "map",
+            "target": "orders[].tp_trigger_price",
+            "source": "catalog"
+          },
+          "batchOrders[].slTriggerPrice": {
+            "decision": "map",
+            "target": "orders[].sl_trigger_price",
+            "source": "catalog"
+          },
+          "batchOrders[].TpWorkingType": {
+            "decision": "map",
+            "target": "orders[].tp_working_type",
+            "source": "catalog"
+          },
+          "batchOrders[].SlWorkingType": {
+            "decision": "map",
+            "target": "orders[].sl_working_type",
+            "source": "catalog"
+          }
+        }
+      },
+      "target": {
+        "tool": "trade_preview_batch_order",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_batch_order",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.place_pending_order",
+      "product": "contract",
+      "method": "POST",
+      "path": "/capi/v3/algoOrder",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "symbol",
+        "side",
+        "positionSide",
+        "type",
+        "quantity",
+        "price",
+        "triggerPrice",
+        "clientAlgoId",
+        "presetTakeProfitPrice",
+        "presetStopLossPrice",
+        "TpWorkingType",
+        "SlWorkingType"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "side": {
+          "decision": "map",
+          "target": "side",
+          "source": "catalog"
+        },
+        "positionSide": {
+          "decision": "map",
+          "target": "position_side",
+          "source": "catalog"
+        },
+        "type": {
+          "decision": "map",
+          "target": "conditional_type",
+          "source": "catalog"
+        },
+        "quantity": {
+          "decision": "map",
+          "target": "quantity",
+          "source": "catalog"
+        },
+        "price": {
+          "decision": "map",
+          "target": "price",
+          "source": "catalog"
+        },
+        "triggerPrice": {
+          "decision": "map",
+          "target": "trigger_price",
+          "source": "catalog"
+        },
+        "clientAlgoId": {
+          "decision": "map",
+          "target": "client_algo_id",
+          "source": "catalog"
+        },
+        "presetTakeProfitPrice": {
+          "decision": "map",
+          "target": "preset_take_profit_price",
+          "source": "catalog"
+        },
+        "presetStopLossPrice": {
+          "decision": "map",
+          "target": "preset_stop_loss_price",
+          "source": "catalog"
+        },
+        "TpWorkingType": {
+          "decision": "map",
+          "target": "tp_working_type",
+          "source": "catalog"
+        },
+        "SlWorkingType": {
+          "decision": "map",
+          "target": "sl_working_type",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_conditional_order",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live"
+        },
+        "confirm_tool": "trade_confirm_conditional_order",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "object",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    },
+    {
+      "legacy_key": "transaction.place_tp_sl_order",
+      "product": "contract",
+      "method": "POST",
+      "path": "/capi/v3/placeTpSlOrder",
+      "auth": "TRADE",
+      "request_transport": "body",
+      "catalog_request_fields": [
+        "symbol",
+        "clientAlgoId",
+        "planType",
+        "triggerPrice",
+        "executePrice",
+        "quantity",
+        "positionSide",
+        "triggerPriceType"
+      ],
+      "field_decisions": {
+        "symbol": {
+          "decision": "map",
+          "target": "symbol",
+          "source": "catalog"
+        },
+        "clientAlgoId": {
+          "decision": "map",
+          "target": "client_algo_id",
+          "source": "catalog"
+        },
+        "planType": {
+          "decision": "map",
+          "target": "plan_type",
+          "source": "catalog"
+        },
+        "triggerPrice": {
+          "decision": "map",
+          "target": "trigger_price",
+          "source": "catalog"
+        },
+        "executePrice": {
+          "decision": "map",
+          "target": "execute_price",
+          "source": "catalog"
+        },
+        "quantity": {
+          "decision": "map",
+          "target": "quantity",
+          "source": "catalog"
+        },
+        "positionSide": {
+          "decision": "map",
+          "target": "position_side",
+          "source": "catalog"
+        },
+        "triggerPriceType": {
+          "decision": "map",
+          "target": "trigger_price_type",
+          "source": "catalog"
+        }
+      },
+      "target": {
+        "tool": "trade_preview_tp_sl",
+        "variant": "preview_confirm",
+        "fixed_arguments": {
+          "market": "futures",
+          "trading_mode": "live",
+          "operation": "place"
+        },
+        "derived_arguments": {
+          "acknowledge_full_position": {
+            "rule": "quantity_zero_or_missing_v1"
+          }
+        },
+        "confirm_tool": "trade_confirm_tp_sl",
+        "hosts": [
+          "generic",
+          "broker_server",
+          "embedded"
+        ],
+        "permission": "TRADE"
+      },
+      "response": {
+        "legacy_container": "array",
+        "raw_policy": "typed_compat_serializer",
+        "http_status_policy": "compat_serializer_only"
+      },
+      "dry_run": {
+        "owner": "mcp_core_library",
+        "network": false
+      },
+      "error_policy": {
+        "name": "typed_fail_closed_v1",
+        "fail_closed": true
+      },
+      "evidence": {
+        "capability": "existing_path",
+        "status": "field_audit_required",
+        "source": "references/contract-api-definitions.json"
+      }
+    }
+  ]
+}

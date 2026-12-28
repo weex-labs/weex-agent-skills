@@ -54,7 +54,7 @@ class PartnerDocsConsistencyTests(unittest.TestCase):
         )
         self.assertIn("check_official_partner_contract.py", skill_text)
 
-    def test_partner_official_drift_parser_extracts_wire_contract_without_trader_generator(self) -> None:
+    def _load_official_drift_checker(self):
         self.assertTrue(OFFICIAL_DRIFT_CHECK.exists())
         spec = importlib.util.spec_from_file_location(
             "check_official_partner_contract_test",
@@ -65,6 +65,10 @@ class PartnerDocsConsistencyTests(unittest.TestCase):
         checker = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = checker
         spec.loader.exec_module(checker)
+        return checker
+
+    def test_partner_official_drift_parser_extracts_wire_contract_without_trader_generator(self) -> None:
+        checker = self._load_official_drift_checker()
         html = """
         <article><div class="theme-doc-markdown markdown">
           <h1>查询子代理数据（代理账户）</h1>
@@ -114,6 +118,98 @@ class PartnerDocsConsistencyTests(unittest.TestCase):
                 }
             ],
         )
+
+    def test_partner_official_drift_parser_reads_current_bilingual_markdown(self) -> None:
+        checker = self._load_official_drift_checker()
+        chinese = """
+        # 查询子代理数据（代理账户）
+
+        - **POST** ```/api/v3/rebate/affiliate/querySubChannelTransactions```
+
+        权重(IP): 10
+        <div class='api-content-wrap'>
+        <strong>请求体（Request Body）</strong>
+
+        | 参数名 | 参数类型 | 是否必须 | 描述 |
+        |:-----|:------|:------|:------|
+        | productType | String | 是 | 产品类型(SPOT或FUTURES) |
+        <strong>请求示例</strong>
+
+        <strong>返回参数</strong>
+
+        | 字段名 | 类型 | 说明 |
+        |:-----|:----|:----|
+        | total | Long | 总记录数 |
+        </div>
+        """
+        english = r"""
+        # Get Affiliate Deal Data
+
+        - **GET** ```/api/v3/agency/getDealData```
+
+        Weight(IP): 10
+        <strong>Request parameters</strong>
+
+        | Parameter | Type | Required? | Description |
+        |:----------|:-----|:----------|:------------|
+        | userIds | List\<Long\> | No | Optional repeated query parameter (e.g. `userIds=123&userIds=456`). Defaults to all direct users |
+        <strong>Request example</strong>
+
+        <strong>Response parameters</strong>
+
+        | Field Name | Type | Description |
+        |:-----------|:-----|:------------|
+        | startTime | String | Start date applied by the upstream service (`yyyy-MM-dd`) |
+        """
+
+        self.assertEqual(checker.parse_official_page(chinese, language="zh"), {
+            "title": "查询子代理数据（代理账户）",
+            "method": "POST",
+            "path": "/api/v3/rebate/affiliate/querySubChannelTransactions",
+            "weight": 10,
+            "request_transport": "body",
+            "request_fields": [{
+                "wire_name": "productType", "type": "String", "official_required": True,
+                "official_description": "产品类型(SPOT或FUTURES)",
+            }],
+            "response_fields": [{
+                "wire_name": "total", "type": "Long", "official_description": "总记录数",
+            }],
+        })
+        self.assertEqual(checker.parse_official_page(english, language="en"), {
+            "title": "Get Affiliate Deal Data",
+            "method": "GET",
+            "path": "/api/v3/agency/getDealData",
+            "weight": 10,
+            "request_transport": "query",
+            "request_fields": [{
+                "wire_name": "userIds", "type": "List<Long>", "official_required": False,
+                "official_description": "Optional repeated query parameter (e.g. userIds=123&userIds=456). Defaults to all direct users",
+            }],
+            "response_fields": [{
+                "wire_name": "startTime", "type": "String",
+                "official_description": "Start date applied by the upstream service ( yyyy-MM-dd)",
+            }],
+        })
+
+    def test_partner_official_drift_fetches_current_markdown_for_legacy_urls(self) -> None:
+        checker = self._load_official_drift_checker()
+        requested = []
+
+        def fetch(url):
+            requested.append(url)
+            return "<html><title>WEEX Developer Documentation</title></html>"
+
+        report = checker.check_official_contract(fetcher=fetch)
+
+        self.assertEqual(len(requested), 14)
+        self.assertTrue(all(url.endswith(".md") for url in requested))
+        self.assertEqual(requested[:2], [
+            "https://www.weex.com/api-doc/zh-CN/products/partner/rebate-endpoints/GetAffiliateUIDs.md",
+            "https://www.weex.com/api-doc/products/partner/rebate-endpoints/GetAffiliateUIDs.md",
+        ])
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["checked_pages"], 0)
 
     def test_internal_withdrawal_status_is_removed_from_partner_contracts(self) -> None:
         skill_text = SKILL.read_text(encoding="utf-8")

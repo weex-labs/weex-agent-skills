@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional
 
 from weex_agent_state import refresh_agent_records
 from weex_profile_language import resolve_language
-from weex_url_policy import BaseUrlPolicyError, validate_weex_base_url
+from weex_url_policy import BaseUrlPolicyError, validate_futures_demo_base_url, validate_weex_base_url
 
 
 ProfileError = RuntimeError
@@ -42,6 +42,7 @@ TEXTS = {
         "save_description_help": "Plain-language note describing what this account is used for, for example: main manual trading account",
         "save_contract_base_url_help": "Optional contract API base URL; leave empty to use the built-in official default https://api-contract.weex.com",
         "save_spot_base_url_help": "Optional spot API base URL; leave empty to use the built-in official default https://api-spot.weex.com",
+        "save_demo_base_url_help": "Futures demo origin: https://api-sim.weex.com or https://stg-api-sim.weex.tech",
         "save_api_key_help": "WEEX API Key; required when creating a new profile unless --prompt-secrets is used",
         "save_api_secret_help": "WEEX Secret Key; required together with --api-key and --api-passphrase",
         "save_api_passphrase_help": "WEEX API Passphrase; required together with --api-key and --api-secret",
@@ -72,6 +73,7 @@ TEXTS = {
         "error_stdin_json_shape": "Secret JSON on stdin must be an object with api_key, api_secret, and api_passphrase",
         "contract_base_url_label": "Contract Base URL",
         "spot_base_url_label": "Spot Base URL",
+        "demo_base_url_label": "Demo Base URL",
         "runtime_dependency_missing": "Unable to start the WEEX profile CLI because Python dependency '{module_name}' is missing. Run scripts/weex_runtime_setup.py --pretty or install requirements.lock with --require-hashes using this interpreter and retry.",
         "runtime_unavailable": "Unable to start the WEEX profile CLI because its runtime dependencies are unavailable.",
     },
@@ -88,6 +90,7 @@ TEXTS = {
         "save_description_help": "用自然语言描述账号用途，例如：主手动交易账号",
         "save_contract_base_url_help": "可选的合约 API Base URL；留空时使用内置官方默认值 https://api-contract.weex.com",
         "save_spot_base_url_help": "可选的现货 API Base URL；留空时使用内置官方默认值 https://api-spot.weex.com",
+        "save_demo_base_url_help": "合约模拟盘地址：https://api-sim.weex.com 或 https://stg-api-sim.weex.tech",
         "save_api_key_help": "WEEX API Key；新建账号时必须提供，除非使用 --prompt-secrets 交互输入",
         "save_api_secret_help": "WEEX Secret Key；必须与 --api-key 和 --api-passphrase 一起提供",
         "save_api_passphrase_help": "WEEX API Passphrase；必须与 --api-key 和 --api-secret 一起提供",
@@ -118,6 +121,7 @@ TEXTS = {
         "error_stdin_json_shape": "stdin 中的密钥 JSON 必须是对象，并包含 api_key、api_secret、api_passphrase 字段",
         "contract_base_url_label": "合约 Base URL",
         "spot_base_url_label": "现货 Base URL",
+        "demo_base_url_label": "模拟盘 Base URL",
         "runtime_dependency_missing": "无法启动 WEEX 账号命令行工具，因为缺少 Python 依赖“{module_name}”。请先运行 scripts/weex_runtime_setup.py --pretty，或使用当前解释器通过 --require-hashes 安装 requirements.lock 后重试。",
         "runtime_unavailable": "无法启动 WEEX 账号命令行工具，因为运行时依赖不可用。",
     },
@@ -214,13 +218,16 @@ def secret_values_from_stdin_json(language: str, enabled: bool) -> Dict[str, str
     return values
 
 
-def validate_base_url_arg(language: str, raw_url: Optional[str], label_key: str) -> Optional[str]:
+def validate_base_url_arg(language: str, raw_url: Optional[str], label_key: str, *, demo: bool = False) -> Optional[str]:
     if raw_url is None:
         return None
     if not raw_url.strip():
         return ""
+    label = t(language, label_key)
     try:
-        return validate_weex_base_url(raw_url, label=t(language, label_key))
+        if demo:
+            return validate_futures_demo_base_url(raw_url, label=label)
+        return validate_weex_base_url(raw_url, label=label, require_origin_only=True)
     except BaseUrlPolicyError as exc:
         raise ProfileError(exc.localized_message(language)) from exc
 
@@ -288,6 +295,7 @@ def cmd_show(args: argparse.Namespace, language: str) -> int:
 def cmd_save(args: argparse.Namespace, language: str) -> int:
     contract_base_url = validate_base_url_arg(language, args.contract_base_url, "contract_base_url_label")
     spot_base_url = validate_base_url_arg(language, args.spot_base_url, "spot_base_url_label")
+    demo_base_url = validate_base_url_arg(language, args.demo_base_url, "demo_base_url_label", demo=True)
 
     api_key = args.api_key
     api_secret = args.api_secret
@@ -308,6 +316,7 @@ def cmd_save(args: argparse.Namespace, language: str) -> int:
         description=args.description,
         contract_base_url=contract_base_url,
         spot_base_url=spot_base_url,
+        demo_base_url=demo_base_url,
         api_key=api_key,
         api_secret=api_secret,
         api_passphrase=api_passphrase,
@@ -400,6 +409,7 @@ def build_parser(language: str) -> argparse.ArgumentParser:
     p_save.add_argument("--description", default=None, help=t(language, "save_description_help"))
     p_save.add_argument("--contract-base-url", default=None, help=t(language, "save_contract_base_url_help"))
     p_save.add_argument("--spot-base-url", default=None, help=t(language, "save_spot_base_url_help"))
+    p_save.add_argument("--demo-base-url", default=None, help=t(language, "save_demo_base_url_help"))
     p_save.add_argument("--api-key", default=None, help=t(language, "save_api_key_help"))
     p_save.add_argument("--api-secret", default=None, help=t(language, "save_api_secret_help"))
     p_save.add_argument("--api-passphrase", default=None, help=t(language, "save_api_passphrase_help"))

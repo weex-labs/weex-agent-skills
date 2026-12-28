@@ -5,7 +5,7 @@ description: Use when the user wants WEEX Partner referral, commission, referral
 
 # WEEX Partner Skill
 
-Use this skill as the natural-language entry point for the seven read-only WEEX Partner query capabilities. REST access, profile resolution, Vault credentials, signing, HTTPS, exact-host enforcement, and transport remain owned by `weex-trader-skill` through `scripts/weex_partner_cli.py`.
+Use this skill as the natural-language entry point for the seven read-only WEEX Partner query capabilities. Profile resolution, Vault-backed credential references, exact-host preflight, and the compatibility envelope remain owned by `weex-trader-skill` through `scripts/weex_partner_cli.py`; the verified MCP owns REST routing, signing, HTTPS, and transport behind that Trader entrypoint.
 
 ## Route First
 
@@ -49,6 +49,7 @@ Use `references/natural-language-regression.json` as the executable host-dialogu
 - For `get-commission`, the optional `coin` filter accepts only `USDT` or `BTC`; reject every other value locally before any Partner REST request.
 - When the official contract supplies multiple legal ranges and time is omitted, use its smallest range. State the default basis and actual UTC start/end. Explicit valid user time takes priority.
 - If only a maximum/history limit is known and no minimum is published, require explicit start/end.
+- For `get-sub-agent-stats`, use calendar dates in `YYYY-MM-DD` with the start strictly before the end. Ask for dates again if given Unix milliseconds.
 - A bounded explicit `get-commission` range longer than three calendar months is the PRD exception: query only its latest three-calendar-month segment, then offer the exact returned earlier-time action until the user's original start is reached. Commission continuation actions are closed millisecond ranges; the earlier segment ends one millisecond before the current segment starts. Do not infer an unbounded history limit; an upstream rejection stops fail-closed.
 - Test-only exception: after trader preflight or a prior response has verified the same profile as `partner_test`, pass `expected_environment=partner_test`. For `get-sub-agent-stats` only, omitted time then uses `source=partner_test_upstream_default` and sends documented null time values. Never use this exception for production or claim that it enforces a bounded time range.
 - Treat `all_confirmed` as the literal JSON boolean `true`; strings and numbers do not authorize an all-referrals query. Normalize every UID as a positive signed 64-bit decimal integer and reject comma-containing or nested values before REST execution.

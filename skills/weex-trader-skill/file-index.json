@@ -45,18 +45,21 @@
       ]
     },
     "scripts/weex_contract_api.py": {
-      "role": "Primary contract/futures REST CLI, including official simulated futures sim.* endpoint routing through explicit trading_mode.",
+      "role": "Primary MCP-backed contract/futures compatibility CLI, including official simulated futures sim.* endpoint routing through explicit trading_mode.",
       "when": [
         "contract market data",
         "contract balances or positions",
         "simulated futures balances or positions",
         "contract order actions",
         "simulated futures order actions",
-        "raw contract endpoint access"
+        "allowlisted contract endpoint-key compatibility access"
       ],
       "depends_on": [
         "references/contract-api-definitions.json",
-        "scripts/weex_profile_store.py"
+        "scripts/weex_profile_store.py",
+        "scripts/weex_mcp_gateway.py",
+        "scripts/weex_mcp_read_compat.py",
+        "scripts/weex_mcp_trade_compat.py"
       ],
       "surface": [
         "list-endpoints",
@@ -68,36 +71,44 @@
       ]
     },
     "scripts/weex_spot_api.py": {
-      "role": "Primary spot REST CLI.",
+      "role": "Primary MCP-backed spot compatibility CLI.",
       "when": [
         "spot market data",
         "spot balances",
+        "funding balances",
+        "previewing a transfer between wallets of the saved account",
         "spot order placement",
-        "raw spot endpoint access"
+        "allowlisted spot endpoint-key compatibility access"
       ],
       "depends_on": [
         "references/spot-api-definitions.json",
-        "scripts/weex_profile_store.py"
+        "scripts/weex_profile_store.py",
+        "scripts/weex_mcp_gateway.py",
+        "scripts/weex_mcp_read_compat.py",
+        "scripts/weex_mcp_trade_compat.py"
       ],
       "surface": [
         "list-endpoints",
         "call",
         "ticker",
-        "place-order"
+        "place-order",
+        "funding-balances",
+        "preview-wallet-transfer"
       ]
     },
     "scripts/weex_partner_api.py": {
-      "role": "Strict read-only executor for the seven allowlisted WEEX Partner endpoints plus a transcript-safe Partner profile preflight, using the production default or a saved HTTPS `*.weex.tech` test origin.",
+      "role": "Strict read-only compatibility executor for seven typed Local MCP Partner tools plus a transcript-safe Partner profile preflight that requires a ready trade-off Local MCP runtime, using the production default or a saved HTTPS `*.weex.tech` test origin.",
       "when": [
         "executing structured Partner queries from weex-partner-skill",
-        "validating and classifying the Partner production or test origin before credential loading",
+        "validating Local MCP readiness and classifying the Partner production or test origin before credential loading",
         "normalizing Partner authentication, permission, validation, rate-limit, upstream, and transport errors"
       ],
       "depends_on": [
         "references/partner-api-definitions.json",
         "scripts/weex_profile_store.py",
         "scripts/weex_agent_state.py",
-        "scripts/weex_url_policy.py"
+        "scripts/weex_url_policy.py",
+        "scripts/weex_mcp_partner_compat.py"
       ],
       "surface": [
         "list-endpoints",
@@ -112,34 +123,284 @@
         "verifying that no Partner write endpoint is exposed"
       ]
     },
+    "references/mcp-capability-mapping.json": {
+      "role": "Machine-readable compatibility source for all 79 Trader Contract, non-Rebate Spot, and Partner endpoint capabilities mapped to typed MCP tools.",
+      "when": [
+        "checking exact legacy endpoint inventory and source catalog parity",
+        "planning MCP tool extensions without silently dropping request fields",
+        "validating target Host, response, dry-run, and error compatibility policy"
+      ],
+      "depends_on": [
+        "references/contract-api-definitions.json",
+        "references/spot-api-definitions.json",
+        "references/partner-api-definitions.json"
+      ]
+    },
+    "references/mcp-boundary-contract-v2.json": {
+      "role": "Non-active MCP/Trader candidate contract for local verification of unified package 0.1.0 and grant v2, including terminal receipts, restart recovery, Host-private reconciliation with closed safe evidence, Gateway grant construction, manual intent binding, local reviewed archival, and the unchanged 14 Direct mutation tool definitions.",
+      "when": [
+        "implementing or reviewing the coordinated MCP and Trader boundary migration",
+        "checking the exact candidate Direct tool, owner, grant terminal, recovery, outcome, and permission contracts",
+        "verifying that the candidate is not treated as active runtime behavior before migration"
+      ],
+      "depends_on": [
+        "references/manual-mutation-intent-v2.json",
+        "references/mcp-compat-field-inventory-v1.json",
+        "references/mcp-compat-field-source-matrix-v1.json",
+        "references/mcp-capability-mapping.json"
+      ]
+    },
+    "references/mcp-boundary-contract-v1.json": {
+      "role": "Immutable historical and superseded package 0.3.0/grant-v1 boundary evidence retained for digest verification and the v2 supersedes binding; not a supported runtime contract.",
+      "when": [
+        "verifying that the historical v1 bytes and digest remain unchanged",
+        "checking the v2 supersedes relationship or an old/new contract matrix"
+      ]
+    },
+    "references/manual-mutation-intent-v2.json": {
+      "role": "Tracked T12 target schema for the universal manual mutation intent, complete PreparedMutation, two digests, stable identity bindings, state and reconciliation machines, MCP-owned reconciliation evidence digests, single-slot policy, legacy migration, and terminal audit records; it is not yet active runtime behavior.",
+      "when": [
+        "implementing or reviewing T12 manual intent persistence and reconciliation",
+        "checking exact state, grant, legacy, single-slot, and audit-journal constraints"
+      ],
+      "depends_on": [
+        "references/mcp-boundary-contract-v2.json"
+      ]
+    },
+    "references/mcp-compat-field-inventory-v1.json": {
+      "role": "Reviewed 79-capability, 2450-field legacy response inventory bound to fixed catalog and facade evidence digests.",
+      "when": [
+        "checking exact legacy success, error, transport, schema-error, and dry-run field coverage",
+        "reviewing any raw-removal or compatibility projection change"
+      ],
+      "depends_on": [
+        "references/contract-api-definitions.json",
+        "references/spot-api-definitions.json",
+        "references/partner-api-definitions.json"
+      ]
+    },
+    "references/mcp-compat-field-source-matrix-v1.json": {
+      "role": "Reviewed exact source decision for every legacy field, with typed-result, transport-meta, Host mapping, target path, and explicit narrowing evidence.",
+      "when": [
+        "implementing per-tool MCP output schemas and Trader legacy projections",
+        "proving that no compatibility field reads raw response data"
+      ],
+      "depends_on": [
+        "references/mcp-boundary-contract-v1.json",
+        "references/mcp-compat-field-inventory-v1.json"
+      ]
+    },
+    "scripts/validate_mcp_boundary_contract.py": {
+      "role": "Offline standard-library validator for current boundary v2, immutable historical v1, Host-private ReconciliationResult safe evidence, manual intent v2, exact compatibility inventory and matrix, approved historical source-evidence bindings, capability-specific target paths, and clean-bundle independence.",
+      "when": [
+        "reviewing or changing any MCP boundary contract artifact",
+        "running repository consistency and candidate preflight checks",
+        "using --verify-current-source-evidence for an explicit drift audit against all ten current Trader and Partner source-evidence files"
+      ],
+      "depends_on": [
+        "references/mcp-boundary-contract-v2.json",
+        "references/mcp-boundary-contract-v1.json",
+        "references/manual-mutation-intent-v2.json",
+        "references/mcp-compat-field-inventory-v1.json",
+        "references/mcp-compat-field-source-matrix-v1.json",
+        "references/mcp-capability-mapping.json"
+      ],
+      "surface": [
+        "validate_bundle",
+        "validate_documents",
+        "--verify-current-source-evidence",
+        "copy_validation_fixture"
+      ]
+    },
+    "scripts/verify_mcp_boundary_pair.py": {
+      "role": "Offline standard-library verifier that binds the current tracked boundary v2 source contract to matching non-active WEEX MCP metadata, runtime/package versions, server metadata, official repository URLs, and optionally the artifact-pinned Trader mapping without executing MCP code.",
+      "when": [
+        "reviewing or changing the coordinated MCP and Trader boundary candidate",
+        "checking that one explicit MCP checkout matches the tracked contract digests and source baselines",
+        "using --require-artifact-pin only after the candidate wheel and sdist hashes are available"
+      ],
+      "depends_on": [
+        "references/mcp-boundary-contract-v2.json",
+        "references/mcp-capability-mapping.json",
+        "scripts/validate_mcp_boundary_contract.py",
+        "the selected MCP checkout src/weex_mcp/compatibility.py, src/weex_mcp/_version.py, server.json, and pyproject.toml"
+      ],
+      "surface": [
+        "expected_mcp_metadata",
+        "expected_runtime_versions",
+        "validate_artifact_pin_candidate",
+        "verify_pair",
+        "--require-artifact-pin"
+      ]
+    },
+    "scripts/verify_mcp_contract_matrix.py": {
+      "role": "Offline acceptance check for two fixed Trader revisions and their exact MCP wheels, including rejection of both cross-version pairs.",
+      "when": [
+        "verifying local candidate and rollback preflight in both Trade modes",
+        "reproducing an artifact pin mismatch without credentials or business requests"
+      ],
+      "depends_on": [
+        "references/mcp-capability-mapping.json",
+        "scripts/weex_mcp_gateway.py"
+      ],
+      "surface": [
+        "--old-skill-revision",
+        "--old-mcp-wheel",
+        "--candidate-skill-revision",
+        "--candidate-mcp-wheel",
+        "--evidence-dir"
+      ]
+    },
+    "scripts/weex_mcp_stg_contract_harness.py": {
+      "role": "Offline T17 rehearsal for the frozen Direct action list, typed read-back, bounded cleanup and sticky stop conditions.",
+      "when": [
+        "validating T17 controls without calling STG or using credentials"
+      ],
+      "surface": ["--fake-only", "--evidence-dir"]
+    },
+    "scripts/weex_mcp_gateway.py": {
+      "role": "Profile-bound embedded Local MCP v2 boundary with fixed artifact and static/dynamic preflight, trusted InvocationContext/CredentialBinding, Vault-backed resolution, host-private prepare and restart recovery, pure ExecutionGrant construction, Direct grant context, and strict wrapper transport metadata.",
+      "when": [
+        "constructing a Local User MCP service for one profile, effective Spot/Futures route pair, and Trade mode",
+        "validating the verified MCP artifact, active manifest, boundary static manifest, and dynamic availability before a business request",
+        "preparing one typed mutation without exposing a public preview tool or consuming a grant",
+        "building one issued execution grant from a verified PreparedMutation and the current trusted Gateway context without persisting or claiming it",
+        "recovering one durable CLAIMED grant through the MCP Host-private service after process restart",
+        "reconciling a saved PreparedMutation through the MCP Host-private read service",
+        "calling an allowlisted typed MCP tool with credentials and grants supplied only through trusted context",
+        "describing one typed request without constructing a service, loading credentials, signing, or sending network traffic",
+        "probing package and manifest readiness without loading credentials or sending a business request"
+      ],
+      "depends_on": [
+        "references/mcp-capability-mapping.json",
+        "references/mcp-boundary-contract-v2.json",
+        "scripts/weex_profile_store.py"
+      ],
+      "surface": [
+        "LocalMcpGateway",
+        "VaultSecretProvider",
+        "McpGatewayError and fixed structured_content/is_error/transport_meta wrapper",
+        "describe_local_mcp_request",
+        "prepare_mutation",
+        "build_execution_grant",
+        "recover_mutation",
+        "reconcile_mutation",
+        "runtime_status",
+        "probe_local_mcp_runtime"
+      ]
+    },
+    "scripts/weex_mcp_read_compat.py": {
+      "role": "Mapping-driven Contract/Spot read compatibility facade that unwraps the fixed Gateway result, preserves top-level transport status, and retains legacy routing precedence and JSON envelopes.",
+      "when": [
+        "mapping a legacy Contract or Spot read endpoint to a typed MCP tool",
+        "resolving effective Spot/Futures origins, timeout, and locale for Local MCP reads",
+        "restoring safe MCP raw/status/error metadata to the existing Trader response envelope"
+      ],
+      "depends_on": [
+        "references/mcp-capability-mapping.json",
+        "scripts/weex_mcp_gateway.py",
+        "scripts/weex_url_policy.py"
+      ],
+      "surface": [
+        "LocalMcpReadSettings",
+        "resolve_local_mcp_read_settings",
+        "McpReadFacade.execute/describe"
+      ]
+    },
+    "scripts/weex_mcp_trade_compat.py": {
+      "role": "Mapping-driven manual Trade facade that preserves the 21 legacy request mappings while using 14 MCP Direct tools, durable intent-v2 grants, typed outcomes, restart recovery, and stored-template reconciliation.",
+      "when": [
+        "mapping a legacy Contract or Spot write endpoint to an MCP Host-private prepare and Direct mutation",
+        "persisting a credential-free manual PreparedMutation for later confirmation",
+        "confirming by durable intent ID and prepared artifact digest across processes",
+        "reconciling a claimed or review-required intent from its stored MCP template",
+        "projecting accepted, rejected, partial, unknown, invocation-rejected, and not-sent outcomes without direct REST fallback"
+      ],
+      "depends_on": [
+        "references/mcp-capability-mapping.json",
+        "references/mcp-boundary-contract-v2.json",
+        "scripts/weex_mcp_gateway.py",
+        "scripts/weex_mcp_read_compat.py",
+        "scripts/weex_order_intent_state.py"
+      ],
+      "surface": [
+        "LocalMcpTradeSettings",
+        "resolve_local_mcp_trade_settings",
+        "McpTradeFacade.preview/describe/confirm/confirm_intent/reconcile_intent"
+      ]
+    },
+    "scripts/weex_mcp_partner_compat.py": {
+      "role": "Mapping-driven Partner compatibility facade that unwraps the fixed Gateway result, restores top-level transport status/rate-limit metadata, and keeps environment validation in the Host.",
+      "when": [
+        "mapping one allowlisted Partner request to a typed Local MCP tool",
+        "restoring Partner profile, environment, status, rate-limit, retry, data, and typed-error metadata",
+        "preserving Partner production/test origin binding and single-request execution"
+      ],
+      "depends_on": [
+        "references/mcp-capability-mapping.json",
+        "scripts/weex_mcp_gateway.py"
+      ],
+      "surface": [
+        "LocalMcpPartnerSettings",
+        "McpPartnerFacade"
+      ]
+    },
+    "scripts/weex_mcp_auto_trade.py": {
+      "role": "Binds one reserved auto submission group to a prepared, durable SQLite grant and verifies the MCP outcome before per-leg settlement.",
+      "when": [
+        "mapping an already-reserved official auto operation to the verified MCP Direct arguments",
+        "issuing one durable grant with the original PreparedMutation",
+        "matching the typed MCP outcome against the persisted grant before projecting individual legs"
+      ],
+      "depends_on": [
+        "scripts/weex_auto_trade_state.py",
+        "scripts/weex_mcp_gateway.py",
+        "scripts/weex_mcp_read_compat.py",
+        "scripts/weex_mcp_trade_compat.py"
+      ],
+      "surface": [
+        "AutoTradeDelegation",
+        "AutoTradeDelegationError"
+      ]
+    },
     "scripts/weex_profile_store.py": {
-      "role": "Shared profile metadata and application-vault backend.",
+      "role": "Shared profile metadata and application-vault backend, including the independent encrypted Local MCP binding key lifecycle and preserved deprecated approval key.",
       "when": [
         "profile resolution",
         "default profile behavior",
         "application vault debugging",
-        "private auth credential loading"
+        "private auth credential loading",
+        "checking, provisioning, or explicitly rotating the encrypted Local MCP binding key",
+        "preserving or diagnosing the deprecated Local MCP approval key during migration"
       ],
       "surface": [
         "metadata load/save",
         "default profile resolution",
         "credential read/write/delete",
-        "credential backend integration"
+        "credential backend integration",
+        "get_or_create_local_mcp_approval_key",
+        "rotate_local_mcp_approval_key",
+        "local_mcp_approval_key_status",
+        "get_or_create_local_mcp_binding_key",
+        "rotate_local_mcp_binding_key",
+        "local_mcp_binding_key_status"
       ]
     },
     "scripts/weex_agent_state.py": {
-      "role": "Lightweight AI-facing cache for stable host routing facts and fresh vault/profile checks.",
+      "role": "Lightweight AI-facing cache for stable host routing facts, fresh vault/profile checks, and additive non-authoritative Local MCP readiness.",
       "when": [
         "bootstrapping AI initialization records",
         "refreshing runtime cache before or during CLI entrypoints",
-        "reading non-secret host, vault, and profile summary state"
+        "reading non-secret host, vault, profile, and Local MCP summary state"
       ],
       "surface": [
         "agent_init_path",
         "agent_runtime_path",
         "build_agent_init_state",
         "build_agent_runtime_state",
-        "refresh_agent_records"
+        "refresh_agent_records",
+        "project_mcp_status",
+        "safe Local MCP readiness projection"
       ]
     },
     "scripts/weex_profile_language.py": {
@@ -157,7 +418,7 @@
       ]
     },
     "scripts/weex_url_policy.py": {
-      "role": "Shared allowlist and shape validation for WEEX REST base URLs.",
+      "role": "Shared allowlist and shape validation for WEEX API base URLs plus auth-header names used only for output redaction.",
       "when": [
         "validating custom contract or spot REST hosts",
         "checking WEEX_API_BASE and market-specific API base overrides",
@@ -205,33 +466,43 @@
       ]
     },
     "scripts/weex_doctor.py": {
-      "role": "User-facing runtime doctor command for guided diagnostics and repair.",
+      "role": "User-facing runtime doctor command for guided GUI repair and read-only Local MCP contract, dynamic availability, Vault, binding-key, and profile diagnostics.",
       "when": [
         "terminal-friendly troubleshooting",
         "one-command GUI diagnosis",
         "guided managed-runtime repair",
-        "verifying whether GUI fallback is already healthy"
+        "verifying whether GUI fallback is already healthy",
+        "checking Local MCP read and trade prerequisites without installing, provisioning, or rotating state"
       ],
       "surface": [
         "gui",
         "build_gui_report",
         "render_gui_report",
-        "cmd_gui"
+        "cmd_gui",
+        "mcp",
+        "build_mcp_report",
+        "render_mcp_report",
+        "cmd_mcp"
       ]
     },
     "scripts/weex_runtime_setup.py": {
-      "role": "Cross-platform one-command runtime setup helper for the current Python interpreter.",
+      "role": "Install locked Python prerequisites and a verified bundled or explicitly supplied local MCP wheel.",
       "when": [
         "installing requirements.lock into the active interpreter with hash verification",
         "repairing a missing pip via ensurepip before installation",
-        "preparing private contract or spot CLI prerequisites"
+        "preparing private contract or spot CLI prerequisites",
+        "reporting Local MCP readiness after prerequisite setup",
+        "installing a bundled or explicitly supplied local MCP wheel with hash verification and no package index"
       ],
       "depends_on": [
         "scripts/weex_agent_state.py",
+        "scripts/weex_gui_bootstrap.py",
+        "references/mcp-capability-mapping.json",
         "requirements.txt",
         "requirements.lock"
       ],
       "surface": [
+        "--mcp-wheel",
         "build_setup_report",
         "run_command",
         "main"
@@ -260,22 +531,31 @@
       ]
     },
     "scripts/weex_order_intent_state.py": {
-      "role": "Pending-order confirmation state store for preview-before-submit trading flows, including trading_mode and environment in the risk signature.",
+      "role": "Owner-only universal manual mutation intent-v2 and GrantConsumer store with platform file locking, atomic confirm-and-issue, MCP-only claim/finalize/recover, single-slot enforcement, strict legacy migration, and append-only terminal audit overlay.",
       "when": [
-        "saving the latest pending order intent",
-        "loading the latest pending order intent",
-        "checking whether an order confirmation intent has expired"
+        "creating or loading the current manual mutation intent",
+        "atomically confirming an intent and issuing its execution grant",
+        "supplying MCP dispatch with file-backed load, claim, finalize, and recover",
+        "recovering a claimed grant after process restart",
+        "recording terminal or resolved reconciliation evidence before releasing the global slot",
+        "migrating old pending intent state without reconstructing or resending it"
       ],
       "depends_on": [
         "scripts/weex_agent_state.py"
       ],
       "surface": [
+        "IntentStateError",
         "intent_path",
-        "build_intent",
-        "save_intent",
-        "load_intent",
-        "clear_intent",
-        "intent_is_expired"
+        "audit_path",
+        "build_unclaimed_intent",
+        "save_unclaimed_intent",
+        "load_manual_intent",
+        "ensure_manual_intent_slot_available",
+        "confirm_and_issue_intent",
+        "execution_grant_for_dispatch",
+        "claimed_execution_grant_for_recovery",
+        "reconciliation_template_for_intent",
+        "FileManualIntentStore"
       ]
     },
     "scripts/weex_risk_review_core.py": {
@@ -306,18 +586,20 @@
       ]
     },
     "scripts/weex_auto_trade.py": {
-      "role": "Stable saved-profile-only JSON facade for automated strategy registration, authorization lifecycle, guarded submission, recovery, event inspection, and official read-only order reconciliation.",
+      "role": "Stable JSON facade for saved-profile strategy operations, guarded submission, official read-only order reconciliation, and local authorization database maintenance.",
       "when": [
         "registering, listing, or retiring a stable automated strategy identity",
         "requesting, inspecting, granting, listing, or revoking an automated-trading authorization",
         "submitting an authorized order through the official runtime and deterministic guard",
         "resolving uncertain usage or explicitly enabling automatic trading after a safe restore",
-        "inspecting per-order authorization events or refreshing official read-only fill facts"
+        "inspecting per-order authorization events or refreshing official read-only fill facts",
+        "checking the local database version or explicitly migrating an older database"
       ],
       "depends_on": [
         "scripts/weex_auto_trade_state.py",
         "scripts/weex_auto_trade_runtime.py",
         "scripts/weex_trade_guard.py",
+        "scripts/weex_order_intent_state.py",
         "scripts/weex_profile_store.py"
       ],
       "surface": [
@@ -336,6 +618,8 @@
         "event-list",
         "snapshot-state",
         "restore-state",
+        "migration-status",
+        "migrate-state",
         "AutoTradeFacade"
       ]
     },
@@ -359,7 +643,7 @@
       ]
     },
     "scripts/weex_auto_trade_state.py": {
-      "role": "Owner-only six-table SQLite state kernel for stable strategies, complete strategy authorization scope, atomic Decimal quota and order-count usage, order ownership, versioned events, schema v5 migrations, managed snapshots, and restore-safe atomic replacement.",
+      "role": "Owner-only SQLite state kernel for strategy authorization, atomic Decimal quota and order-count usage, order ownership, versioned events, explicit schema v6 migration, managed snapshots, and restore-safe atomic replacement.",
       "when": [
         "following automated authorization state transitions behind the facade",
         "auditing submission-group and per-leg quota/order ownership",
@@ -370,6 +654,7 @@
         "AutoTradeState",
         "StateConflictError",
         "prepare_submission_group",
+        "read_delegated_submission_group",
         "reserve_usage",
         "settle_usage",
         "resolve_uncertain_usage",
@@ -377,6 +662,8 @@
         "record_manual_fallback",
         "record_order",
         "reconcile_order",
+        "migration_status",
+        "migrate_state",
         "snapshot_state",
         "restore_state"
       ]
@@ -408,7 +695,7 @@
       ]
     },
     "scripts/weex_trade_guard.py": {
-      "role": "Trade guard that previews order risk, previews TP/SL conditional order risk, scans current account risk, stores environment-bound intents, gates live or demo order submission, and enforces automatic scope/quota plus Spot product-quantity and side-specific asset-balance checks before injected official order submission.",
+      "role": "Trade guard that previews order and TP/SL risk, presents localized confirmation, confirms durable intent-v2 mutations, reconciles by stored intent ID, scans account risk, and keeps automatic scope/quota checks isolated from the manual grant store.",
       "when": [
         "previewing a futures or spot order before submission",
         "previewing a simulated futures order before submission",
@@ -418,6 +705,7 @@
         "requiring explicit confirmation plus --confirm-live before a real order is sent",
         "requiring explicit confirmation plus --confirm-demo before a simulated futures order is sent",
         "submitting a previously previewed pending order or TP/SL intent",
+        "reconciling one durable manual mutation intent without accepting caller-supplied outcome evidence",
         "submitting an official Spot/Futures automatic order only after deterministic risk, valuation, authorization, and atomic quota checks"
       ],
       "depends_on": [
@@ -433,11 +721,15 @@
         "account-scan",
         "confirm-order",
         "confirm-tp-sl",
+        "confirm-mutation",
+        "reconcile-intent",
         "cmd_preview_order",
         "cmd_preview_tp_sl",
         "cmd_account_scan",
         "cmd_confirm_order",
+        "cmd_reconcile_intent",
         "cmd_confirm_tp_sl",
+        "cmd_confirm_mutation",
         "resolve_official_auto_trade_operation",
         "submit_authorized_order"
       ]
@@ -706,7 +998,7 @@
       ]
     },
     "references/auth-and-signing.md": {
-      "role": "Compact auth and signing reference for private REST calls.",
+      "role": "Compact boundary reference for Trader credential-ref injection and MCP-owned private REST signing/transport.",
       "when": [
         "signing behavior",
         "auth header debugging",
